@@ -477,16 +477,23 @@ export class LiveSyncVault {
                 "opening the remote database timed out"
             );
         } catch (error) {
-            // `ready` also rejects when the live change feed commonlib opens
-            // during initialisation cannot be established, so fall through to
-            // an explicit reachability probe before deciding it is fatal.
+            // A successful HTTP probe after `ready` failed only proves CouchDB
+            // is reachable NOW. Commonlib may still be missing its initialized
+            // write machinery, and its rejected ready promise cannot recover.
+            // Never advertise this child as usable; the Rust supervisor recycles
+            // children with retryable compatibility verdicts using its backoff.
             const classified = statusFromTransportError(error);
             const probe = await this.probeReachable();
             if (probe !== "ok") {
                 this.compatibility = probe;
                 return this.outcome();
             }
-            logStderr("compat", `database open reported a problem, continuing: ${classified.detail}`);
+            logStderr("compat", `database initialization failed before CouchDB recovered: ${classified.detail}`);
+            this.compatibility = {
+                status: classified.status === "unreachable" ? "unreachable" : "unknown",
+                detail: "LiveSync initialization failed although CouchDB is now reachable; a fresh initialization is required",
+            };
+            return this.outcome();
         }
 
         const probe = await this.probeReachable();

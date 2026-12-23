@@ -2,6 +2,15 @@
 
 All notable changes to deep-obsidian-mcp are documented here.
 
+## Unreleased
+
+### Fixed
+
+- A writable CouchDB / LiveSync mount no longer reports ready when commonlib's
+  initial database open fails but a subsequent reachability probe succeeds.
+  The existing readiness-recovery loop starts a fresh sidecar with backoff,
+  restoring the write plane without restarting the MCP service or CouchDB.
+
 ## v0.2.0-alpha.14 — 2026-11-21
 
 ### Added

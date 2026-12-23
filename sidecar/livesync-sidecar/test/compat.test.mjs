@@ -8,8 +8,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Sidecar, withSidecar, PROTOCOL_VERSION } from "./harness.mjs";
-import { encryptedVault, smallVault } from "./fixtures.mjs";
+import { Sidecar, withCouch, withSidecar, PROTOCOL_VERSION } from "./harness.mjs";
+import { encryptedVault, smallVault, writableVault } from "./fixtures.mjs";
 
 /** Asserts initialize reported `status`, and that reads are then refused. */
 async function expectStatus(options, status, detailPattern) {
@@ -237,4 +237,41 @@ test("obfuscated ids without an obfuscation passphrase are refused", async () =>
         eden: {},
     };
     await expectStatus({ vault }, "e2ee-required", /obfuscated document ids/);
+});
+
+// CouchDB can recover between commonlib's first database-open request and the
+// sidecar's explicit probe. A successful probe is NOT proof that commonlib's
+// write machinery finished initializing. The supervisor needs a non-ok
+// verdict to recycle this child instead of keeping a permanently broken writer.
+test("a failed database open followed by a successful probe stays degraded", async () => {
+    await withCouch({ vault: writableVault(), writable: true, mode: "read-write" }, async ({ couch, open }) => {
+        couch.failNextRequests = 1;
+        const { sidecar, initializeResult } = await open();
+        assert.equal(initializeResult.compatibility.status, "unreachable");
+        assert.match(initializeResult.compatibility.detail, /initialization failed/);
+        assert.equal((await sidecar.call("health", {})).status, "degraded");
+        const read = await sidecar.send("read", { path: "Beta.md" });
+        assert.equal(read.error?.data.kind, "incompatible-remote");
+        const write = await sidecar.send("write", {
+            path: "Recovery.md",
+            content: { kind: "text", text: "recovered\n" },
+            baseRev: null,
+        });
+        assert.equal(write.error?.data.kind, "incompatible-remote");
+        assert.deepEqual(couch.writes, [], "failed initialization must not attempt writes");
+
+        // A fresh child, as created by the Rust readiness-recovery loop,
+        // can fully initialize against the now-available database.
+        await sidecar.shutdown();
+        const recovered = await open();
+        assert.equal(recovered.initializeResult.compatibility.status, "ok");
+        const created = await recovered.sidecar.call("write", {
+            path: "Recovery.md",
+            content: { kind: "text", text: "recovered\n" },
+            baseRev: null,
+        });
+        assert.equal(created.created, true);
+        const result = await recovered.sidecar.call("read", { path: "Recovery.md" });
+        assert.equal(result.text, "recovered\n");
+    });
 });
