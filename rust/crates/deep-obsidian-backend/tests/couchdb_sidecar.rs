@@ -2526,6 +2526,53 @@ async fn a_remote_down_at_handshake_time_recovers_by_itself_when_the_remote_retu
     supervisor.shutdown().await;
 }
 
+/// A short startup outage can end before the sidecar's explicit liveness probe.
+/// The original commonlib initialization has still failed: a successful probe
+/// must not suppress the supervisor's recovery loop or strand the write plane.
+#[tokio::test]
+async fn writable_mount_recovers_after_a_failed_open_and_successful_probe() {
+    require_prerequisites!();
+    let mut couch = MockCouch::start_writable("small");
+    couch.fail_next_requests(1);
+    let (supervisor, backend) = writable_backend(&couch);
+    supervisor
+        .ensure_started()
+        .await
+        .expect("a failed database open must produce a compatibility verdict");
+
+    // Only poll local health, never prod the backend to restart a child. The
+    // first child must be replaced even though CouchDB has already recovered.
+    let recovered = poll_until_ok("a fresh writable sidecar", || {
+        let supervisor = supervisor.clone();
+        async move {
+            let health = supervisor.health();
+            if health.is_ready() && health.starts > 1 {
+                Ok(health)
+            } else {
+                Err(format!("not yet recovered: {health:?}"))
+            }
+        }
+    })
+    .await;
+    assert!(recovered.starts > 1);
+    assert!(couch.writes().is_empty(), "startup must never mutate CouchDB");
+
+    let path = "Recovery.md";
+    let content = "write after automatic recovery\n";
+    backend
+        .execute(BackendRequest::write_text(path, content))
+        .await
+        .expect("the recovered mount must write, not just read");
+    let actual = backend
+        .execute(BackendRequest::read_text(path))
+        .await
+        .expect("read back the committed note")
+        .into_text()
+        .expect("text");
+    assert_eq!(actual, content);
+    supervisor.shutdown().await;
+}
+
 /// The other half of the recovery rule: a verdict whose remedy lives in the MOUNT
 /// CONFIG is never retried, because a running supervisor cannot re-read its config.
 ///
