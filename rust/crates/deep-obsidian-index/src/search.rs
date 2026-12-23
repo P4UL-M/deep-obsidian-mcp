@@ -349,6 +349,23 @@ pub fn semantic_scores_for_chunks(
     query_embedding: &[f64],
     chunks: &[(String, usize)],
 ) -> Result<Vec<Option<f64>>> {
+    semantic_scores_for_chunks_at(
+        index,
+        query_embedding,
+        chunks,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+/// Score chunks against a caller-supplied freshness instant. Federation must
+/// use the same instant for every mount, otherwise equal vectors and equal
+/// modification times can rank differently just because a mount was scored later.
+pub fn semantic_scores_for_chunks_at(
+    index: &SearchIndex,
+    query_embedding: &[f64],
+    chunks: &[(String, usize)],
+    now_ms: i64,
+) -> Result<Vec<Option<f64>>> {
     if chunks.is_empty() {
         return Ok(Vec::new());
     }
@@ -369,7 +386,6 @@ pub fn semantic_scores_for_chunks(
 
     let mut scores = Vec::with_capacity(chunks.len());
     let mtimes = freshness::timestamps(index);
-    let now = chrono::Utc::now().timestamp_millis();
     for (path, chunk_index) in chunks {
         let blob: Option<Vec<u8>> = statement
             .query_row(params![path, *chunk_index as i64], |row| {
@@ -385,7 +401,7 @@ pub fn semantic_scores_for_chunks(
                         dense_cosine(query_embedding, &document),
                         index.freshness,
                         mtimes.get(path.as_str()).copied().unwrap_or(0),
-                        now,
+                        now_ms,
                     )
                 }),
         );

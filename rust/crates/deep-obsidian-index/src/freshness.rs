@@ -346,7 +346,7 @@ mod tests {
     use crate::{
         index::{build_index, SemanticBackend},
         search::{
-            bm25_search_with_options, semantic_scores_for_chunks,
+            bm25_search_with_options, semantic_scores_for_chunks, semantic_scores_for_chunks_at,
             semantic_search_with_query_vector_sql, RankingOptions,
         },
     };
@@ -419,6 +419,31 @@ mod tests {
         fn conn(&self) -> Connection {
             open_index_connection(&self.index.context.as_ref().unwrap().index_file, false).unwrap()
         }
+    }
+
+    #[test]
+    fn independently_scored_chunks_share_the_supplied_freshness_instant() {
+        let mut f = Fixture::new(3);
+        configure(&mut f.index, FreshnessLevel::Classic).unwrap();
+
+        // The first two chunks have identical vectors and modification times.
+        // Score them in separate batches, as the federated reranker does.
+        let first = [(String::from("note-0000.md"), 0)];
+        let second = [(String::from("note-0001.md"), 0)];
+        let mtime = f.index.file_snapshots[0].mtime_ms;
+        assert_eq!(mtime, f.index.file_snapshots[1].mtime_ms);
+        let now = mtime as i64 + 90 * 86_400_000;
+        let score = |keys: &[(String, usize)], at| {
+            semantic_scores_for_chunks_at(&f.index, &[1., 0.], keys, at).unwrap()[0].unwrap()
+        };
+        let initial = score(&first, now);
+        assert_eq!(initial, score(&second, now));
+        assert_eq!(
+            initial,
+            semantic_score(1., FreshnessLevel::Classic, mtime, now)
+        );
+        // A different instant should still change the freshness contribution.
+        assert!(score(&second, now + 90 * 86_400_000) < initial);
     }
 
     #[test]

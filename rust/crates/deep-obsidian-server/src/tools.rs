@@ -2458,7 +2458,7 @@ async fn apply_federated_rerank(
             let vector = query_vector.clone();
             // A failure here costs those candidates their semantic score and nothing else.
             let scores = crate::embedding_requests::spawn_blocking(move || {
-                index_search::semantic_scores_for_chunks(&index, &vector, &keys)
+                index_search::semantic_scores_for_chunks_at(&index, &vector, &keys, freshness_now)
             })
             .await
             .ok()

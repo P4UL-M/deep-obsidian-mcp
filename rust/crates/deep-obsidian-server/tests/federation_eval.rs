@@ -1757,8 +1757,10 @@ async fn explicit_default_weights_preserve_federated_ranking() {
             }),
         )
         .await;
-    // Freshness depends on wall-clock milliseconds, so raw component scores can drift
-    // between calls. Candidate order and discrete RRF contributions must be identical.
+    // All fixture notes have the same mtime. The reranker uses a single
+    // freshness instant across mounts, so it must not break equal-score ties
+    // according to which mount happened to be scored later. Raw component
+    // scores can drift across calls, but order and discrete RRF must match.
     let ranking = |payload: &Value| {
         payload["matches"]
             .as_array()
