@@ -95,12 +95,14 @@ pub struct AppState {
     /// whose capability it has read there.
     pub rg_available: bool,
     /// Shared store of pending out-of-band uploads. Both the `request_vault_upload`
-    /// tool handler (mint) and the `PUT /upload/{token}` endpoint (consume) share it.
+    /// tool handler (mint) and the `PUT /upload` endpoint (consume) share it.
     pub uploads: UploadStore,
     /// Base URL the upload endpoint is reachable at, e.g. `http://127.0.0.1:7777`.
     /// `Some` only under the HTTP transport; `None` under stdio (no HTTP listener),
     /// in which case `request_vault_upload` returns a clear transport error.
     pub upload_base: Option<String>,
+    /// Request-local proof attached by HTTP auth; never a bearer.
+    pub(crate) upload_authorization: Option<crate::auth::UploadAuthorization>,
 }
 
 impl AppState {
@@ -147,6 +149,7 @@ impl AppState {
             rg_available,
             uploads: UploadStore::new(),
             upload_base: None,
+            upload_authorization: None,
         }
     }
 

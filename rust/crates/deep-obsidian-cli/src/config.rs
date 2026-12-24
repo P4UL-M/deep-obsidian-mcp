@@ -245,6 +245,10 @@ pub fn resolve_runtime_config(options: &ServiceOptions) -> Result<ResolvedRuntim
         transport: Some(transport),
         stdio_mode: Some(stdio_mode),
         http: Some(HttpConfigInput {
+            public_origin: config_file
+                .as_ref()
+                .and_then(|config| config.http.as_ref())
+                .and_then(|http| http.public_origin.clone()),
             host: http_host,
             port: Some(http_port),
             mcp_path: Some(normalize_http_path(http_mcp_path_raw.as_deref(), "/mcp")),

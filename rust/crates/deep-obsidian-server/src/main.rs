@@ -40,6 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         transport: Some(TransportMode::Http),
         stdio_mode: None,
         http: Some(HttpConfigInput {
+            public_origin: None,
             host: Some(args.host),
             port: Some(args.port),
             mcp_path: Some(args.mcp_path),

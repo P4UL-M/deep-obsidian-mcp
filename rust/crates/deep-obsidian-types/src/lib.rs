@@ -68,6 +68,8 @@ pub struct HttpConfig {
     pub port: u16,
     pub mcp_path: String,
     pub health_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -77,6 +79,8 @@ pub struct HttpConfigInput {
     pub port: Option<u16>,
     pub mcp_path: Option<String>,
     pub health_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -240,8 +244,8 @@ pub fn default_oauth_refresh_ttl() -> u64 {
 pub struct AuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<OAuthConfig>,
-    /// When true, `/mcp` and `/upload` require a matching `Authorization: Bearer`
-    /// token.
+    /// When true, `/mcp` requires a matching `Authorization: Bearer` token;
+    /// `PUT /upload` always requires an upload-specific credential.
     pub enabled: bool,
     /// Reference to the stored bearer token. Resolved at startup through the
     /// shared secret store.

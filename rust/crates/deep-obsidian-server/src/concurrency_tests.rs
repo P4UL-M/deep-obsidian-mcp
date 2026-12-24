@@ -179,7 +179,7 @@ async fn dispatch(
             let _ = tx.send(());
         }
     }
-    mcp_handler(State(wire.state), None, Json(request))
+    mcp_handler(State(wire.state), None, None, Json(request))
         .await
         .into_response()
 }
@@ -365,7 +365,7 @@ async fn cancelling_remote_handlers_keeps_the_write_locked_until_completion() {
             "name":"edit_note","arguments":{"path":"Doc.md","edits":[{"old":"# Doc","new":"# First"}]}
         }})).unwrap();
         let a = tokio::spawn(async move {
-            mcp_handler(State(state), None, Json(request))
+            mcp_handler(State(state), None, None, Json(request))
                 .await
                 .into_response()
         });

@@ -140,6 +140,7 @@ impl Fixture {
             transport: TransportMode::Http,
             stdio_mode: StdioMode::Auto,
             http: HttpConfig {
+                public_origin: None,
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mcp_path: "/mcp".to_string(),
@@ -1086,7 +1087,7 @@ async fn an_upload_can_be_minted_for_a_path_on_a_non_root_mount() {
     assert!(payload["uploadUrl"]
         .as_str()
         .expect("uploadUrl")
-        .contains("/upload/"));
+        .ends_with("/upload"));
 
     // A path under no mount is still refused at mint, before any capability token
     // is issued.
@@ -2279,11 +2280,12 @@ async fn an_upload_round_trips_through_the_mcp_surface_on_a_couchdb_mount() {
         .as_str()
         .expect("uploadUrl")
         .to_string();
-    assert!(upload_url.contains("/upload/"), "{upload_url}");
-    let token = upload_url
-        .rsplit('/')
-        .next()
-        .expect("a token at the end of the url")
+    assert!(upload_url.ends_with("/upload"), "{upload_url}");
+    let token = payload["uploadHeaders"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer upload_")
+        .unwrap()
         .to_string();
 
     // 2. Commit, through the same function the HTTP handler drives. The token is claimed

@@ -28,6 +28,8 @@ pub enum ConfigError {
     InvalidEmbedding(&'static str),
     #[error("invalid OAuth configuration: {0}")]
     InvalidOAuth(&'static str),
+    #[error("http.publicOrigin must be an HTTPS origin (HTTP only on loopback), without credentials, path, query or fragment")]
+    InvalidPublicOrigin,
     #[error("missing vault path")]
     MissingVaultPath,
     #[error("invalid transport mode for HTTP service: {0:?}")]
@@ -735,7 +737,7 @@ pub fn normalize_service_config(
         });
     let transport = input.transport.unwrap_or(TransportMode::Http);
     let stdio_mode = input.stdio_mode.unwrap_or(StdioMode::Auto);
-    let http = normalize_http_input(input.http);
+    let http = normalize_http_input(input.http)?;
     let auto_reindex = normalize_auto_reindex_input(input.auto_reindex);
     let embedding = normalize_embedding_input(input.embedding)?;
     let artifact_embedding = normalize_embedding_input(input.artifact_embedding)?;
@@ -852,6 +854,7 @@ pub fn to_persisted_config(config: &ResolvedServiceConfig) -> PersistedServiceCo
             port: Some(config.http.port),
             mcp_path: Some(config.http.mcp_path.clone()),
             health_path: Some(config.http.health_path.clone()),
+            public_origin: config.http.public_origin.clone(),
         }),
         auto_reindex: Some(AutoReindexConfigInput {
             enabled: Some(config.auto_reindex.enabled),
@@ -1066,9 +1069,72 @@ pub fn render_config_text(
     Ok(format!("{text}\n"))
 }
 
-fn normalize_http_input(input: Option<HttpConfigInput>) -> HttpConfig {
+#[cfg(test)]
+mod upload_origin_tests {
+    use super::*;
+
+    #[test]
+    fn public_origin_is_validated_and_persisted() {
+        for value in [
+            "http://example.org",
+            "https://user:pw@example.org",
+            "https://example.org/base",
+            "https://example.org?q=x",
+            "https://example.org/#f",
+        ] {
+            let input = HttpConfigInput {
+                public_origin: Some(value.into()),
+                ..Default::default()
+            };
+            assert!(normalize_http_input(Some(input)).is_err(), "{value}");
+        }
+        for (value, expected) in [
+            ("https://EXAMPLE.org/", "https://example.org"),
+            ("http://127.0.0.1:4100", "http://127.0.0.1:4100"),
+            ("http://[::1]:4100", "http://[::1]:4100"),
+        ] {
+            let input = HttpConfigInput {
+                public_origin: Some(value.into()),
+                ..Default::default()
+            };
+            let normalized = normalize_http_input(Some(input)).unwrap();
+            assert_eq!(normalized.public_origin.as_deref(), Some(expected));
+        }
+        let default = normalize_http_input(None).unwrap();
+        assert!(serde_json::to_value(default)
+            .unwrap()
+            .get("publicOrigin")
+            .is_none());
+    }
+}
+
+fn normalize_http_input(input: Option<HttpConfigInput>) -> Result<HttpConfig, ConfigError> {
     let input = input.unwrap_or_default();
-    HttpConfig {
+    let public_origin = input
+        .public_origin
+        .as_deref()
+        .map(|value| {
+            let url = url::Url::parse(value).map_err(|_| ConfigError::InvalidPublicOrigin)?;
+            let loopback = match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(url::Host::Domain(host)) => host == "localhost",
+                None => false,
+            };
+            if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(ConfigError::InvalidPublicOrigin);
+            }
+            Ok(url.origin().ascii_serialization())
+        })
+        .transpose()?;
+    Ok(HttpConfig {
         host: input
             .host
             .as_deref()
@@ -1082,7 +1148,8 @@ fn normalize_http_input(input: Option<HttpConfigInput>) -> HttpConfig {
             .unwrap_or(DEFAULT_HTTP_PORT),
         mcp_path: normalize_http_path(input.mcp_path.as_deref(), DEFAULT_HTTP_MCP_PATH),
         health_path: normalize_http_path(input.health_path.as_deref(), DEFAULT_HTTP_HEALTH_PATH),
-    }
+        public_origin,
+    })
 }
 
 fn normalize_auto_reindex_input(input: Option<AutoReindexConfigInput>) -> AutoReindexConfig {

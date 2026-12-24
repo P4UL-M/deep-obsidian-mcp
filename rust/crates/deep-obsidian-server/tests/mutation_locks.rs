@@ -72,6 +72,7 @@ impl Fixture {
             transport: deep_obsidian_types::TransportMode::Http,
             stdio_mode: deep_obsidian_types::StdioMode::Auto,
             http: deep_obsidian_types::HttpConfig {
+                public_origin: None,
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mcp_path: "/mcp".to_string(),

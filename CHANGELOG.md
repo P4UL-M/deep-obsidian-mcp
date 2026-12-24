@@ -2,6 +2,17 @@
 
 All notable changes to deep-obsidian-mcp are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Binary uploads in both classic and multiuser HTTP use the same fixed
+  `PUT /upload` endpoint and destination-bound upload-only bearer. The original
+  MCP credential is never exposed. The issuing authorization and current write
+  permissions are rechecked at upload and commit. Configure `http.publicOrigin`
+  for proxies, or reuse the configured OAuth issuer origin. Clients must use
+  the returned upload header and URL instead of the former token-in-URL format.
+
 ## v0.2.0-alpha.15 — 2026-12-23
 
 ### Fixed

@@ -251,23 +251,28 @@ impl OAuthState {
         }
     }
 
-    fn token_identity(&self, token: &str) -> Option<TokenIdentity> {
+    fn token_identity_by_digest(&self, digest: &[u8; 32]) -> Option<TokenIdentity> {
         let mut store = self.store.lock().expect("OAuth store lock");
         store.prune();
-        store
-            .tokens
-            .get(&hash(token))
-            .map(|token| token.identity.clone())
+        store.tokens.get(digest).map(|token| token.identity.clone())
     }
 
     pub fn accepts(&self, token: &str) -> bool {
-        self.token_identity(token)
+        self.accepts_by_digest(&hash(token))
+    }
+
+    pub(crate) fn accepts_by_digest(&self, digest: &[u8; 32]) -> bool {
+        self.token_identity_by_digest(digest)
             .is_some_and(|identity| self.identity_is_current(&identity))
     }
 
     /// Returns a current verified user for a multiuser access token.
     pub fn principal(&self, token: &str) -> Option<Principal> {
-        let TokenIdentity::User(principal) = self.token_identity(token)? else {
+        self.principal_by_digest(&hash(token))
+    }
+
+    pub(crate) fn principal_by_digest(&self, digest: &[u8; 32]) -> Option<Principal> {
+        let TokenIdentity::User(principal) = self.token_identity_by_digest(digest)? else {
             return None;
         };
         self.control
@@ -1045,6 +1050,127 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn revoking_oauth_access_token_invalidates_delegated_upload() {
+        use deep_obsidian_control::{ControlStore, Grant, InitialUser, Role};
+        let root = std::env::temp_dir().join(format!("dob-upload-oauth-{}", std::process::id()));
+        fs::create_dir_all(root.join("vault")).unwrap();
+        let config = deep_obsidian_config::normalize_service_config(ServiceConfigInput {
+            vault_path: Some(root.join("vault")),
+            index_dir: Some(root.join("index")),
+            ..Default::default()
+        })
+        .unwrap();
+        let backends = MountBackends::build(&config);
+        let runtimes = MountRuntimes::new(&config, &backends);
+        let control = ControlStore::open(root.join("control.sqlite")).unwrap();
+        let generated = control
+            .enable(
+                &[InitialUser {
+                    name: "owner".into(),
+                    default_mount: Some("vault".into()),
+                    grants: vec![Grant {
+                        mount_id: "vault".into(),
+                        role: Role::Owner,
+                    }],
+                }],
+                &["vault".into()],
+            )
+            .unwrap();
+        let principal = control
+            .authenticate("owner", generated[0].password.expose_secret())
+            .unwrap()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let oauth = Arc::new(
+            OAuthState::new(
+                &OAuthConfig {
+                    issuer_url: base.clone(),
+                    access_token_ttl_seconds: 3600,
+                    refresh_token_ttl_seconds: 3600,
+                },
+                "/mcp",
+                None,
+            )
+            .unwrap()
+            .with_control(control.clone()),
+        );
+        let access = "test-oauth-user-access";
+        oauth.store.lock().unwrap().tokens.insert(
+            hash(access),
+            AccessToken {
+                identity: TokenIdentity::User(principal),
+                expires: Instant::now() + Duration::from_secs(3600),
+                family: None,
+            },
+        );
+        let mut state = AppState::with_backends(config.clone(), runtimes, &backends)
+            .with_upload_base(base.clone())
+            .with_auth(AuthState {
+                enabled: true,
+                token: Some(secrecy::SecretString::new(SECRET.into())),
+                oauth: Some(oauth.clone()),
+                allowed_origins: Arc::new(vec![]),
+            });
+        state.control = Some(control);
+        let router = crate::bootstrap::http_router(&config, state);
+        let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mint = |path: &str| {
+            client
+                .post(format!("{base}/mcp"))
+                .bearer_auth(access)
+                .json(&json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"request_vault_upload","arguments":{"path":path}}
+                }))
+        };
+        let sent: serde_json::Value = mint("ok.bin").send().await.unwrap().json().await.unwrap();
+        let pending: serde_json::Value = mint("revoked.bin")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let header = |response: &serde_json::Value| {
+            response["result"]["structuredContent"]["uploadHeaders"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let ok = client
+            .put(format!("{base}/upload"))
+            .header("Authorization", header(&sent))
+            .body("oauth data")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let revoke = client
+            .post(format!("{base}/revoke"))
+            .form(&[("token", access)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::OK);
+        assert!(oauth.principal(access).is_none());
+        let denied = client
+            .put(format!("{base}/upload"))
+            .header("Authorization", header(&pending))
+            .body("revoked")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(!root.join("vault/revoked.bin").exists());
+        assert_eq!(fs::read(root.join("vault/ok.bin")).unwrap(), b"oauth data");
+        handle.abort();
+        let _ = handle.await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
     async fn fixture() -> Fixture {
         fixture_with_refresh(deep_obsidian_types::default_oauth_refresh_ttl()).await
     }
@@ -1079,15 +1205,17 @@ mod tests {
         });
         let protected = Router::new()
             .route("/mcp", post(|| async { "MCP allowed" }))
-            .route(
-                "/upload/{token}",
-                axum::routing::put(|| async { "Upload allowed" }),
-            )
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 crate::auth::require_auth,
             ));
-        let app = routes("/mcp").merge(protected).with_state(state);
+        let app = routes("/mcp")
+            .merge(protected)
+            .route(
+                "/upload",
+                axum::routing::put(crate::bootstrap::grant_upload_handler),
+            )
+            .with_state(state);
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -1470,13 +1598,13 @@ mod tests {
             );
             assert_eq!(
                 f.client
-                    .put(format!("{}/upload/test", f.base))
+                    .put(format!("{}/upload", f.base))
                     .bearer_auth(bearer)
                     .send()
                     .await
                     .unwrap()
                     .status(),
-                StatusCode::OK
+                StatusCode::UNAUTHORIZED
             );
         }
         let replay = exchange(&f, &client, &code, VERIFIER, None, REDIRECT).await;
@@ -1494,7 +1622,7 @@ mod tests {
             .unwrap()
             .expires = Instant::now() - Duration::from_secs(1);
         for bearer in [None, Some("wrong"), Some(access)] {
-            for path in ["/mcp", "/upload/test"] {
+            for path in ["/mcp", "/upload"] {
                 let mut request = if path == "/mcp" {
                     f.client.post(format!("{}{path}", f.base))
                 } else {

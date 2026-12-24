@@ -15,6 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rand::RngCore;
 use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::mcp::AppState;
@@ -50,6 +51,59 @@ pub fn generate_token() -> String {
     out
 }
 
+/// Server-only proof of the source authorization, never a reusable bearer.
+/// The upload grant cannot survive revocation or expiry of this session.
+#[derive(Clone, Debug)]
+pub(crate) enum UploadAuthorization {
+    OAuth([u8; 32]),
+    Control(String),
+    Legacy([u8; 32]),
+    Local,
+}
+
+impl UploadAuthorization {
+    pub(crate) fn principal(&self, state: &AppState) -> Option<deep_obsidian_control::Principal> {
+        match self {
+            Self::OAuth(digest) => state.auth.oauth.as_ref()?.principal_by_digest(digest),
+            Self::Control(digest) => state
+                .control
+                .as_ref()?
+                .session_by_digest(digest)
+                .ok()
+                .flatten(),
+            Self::Legacy(_) | Self::Local => None,
+        }
+    }
+
+    pub(crate) fn valid_for_classic(&self, state: &AppState) -> bool {
+        if state.multiuser_enabled() {
+            return false;
+        }
+        match self {
+            Self::Local => !state.auth.enabled,
+            Self::Legacy(digest) => {
+                state.auth.enabled
+                    && state.auth.token.as_ref().is_some_and(|token| {
+                        let current: [u8; 32] =
+                            Sha256::digest(token.expose_secret().as_bytes()).into();
+                        bool::from(digest.ct_eq(&current))
+                    })
+            }
+            Self::OAuth(digest) => state
+                .auth
+                .oauth
+                .as_ref()
+                .is_some_and(|oauth| oauth.accepts_by_digest(digest)),
+            Self::Control(_) => false,
+        }
+    }
+
+    pub(crate) fn matches(&self, state: &AppState, user_id: &str, version: u64) -> bool {
+        self.principal(state)
+            .is_some_and(|p| p.user_id == user_id && p.credential_version == version)
+    }
+}
+
 /// Axum middleware enforcing `Origin` validation (always) and bearer auth (when
 /// enabled). Returns `403` for a disallowed origin and `401` (with a
 /// bearer challenge) for a missing or invalid token. OAuth mode adds resource
@@ -83,27 +137,83 @@ pub async fn require_auth(
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(extract_bearer);
-        let principal = token.and_then(|token| {
-            state
-                .auth
-                .oauth
-                .as_ref()
-                .and_then(|oauth| oauth.principal(token))
-                .or_else(|| {
-                    state
-                        .control
-                        .as_ref()
-                        .and_then(|control| control.session(token).ok().flatten())
-                })
+        let authorized = token.and_then(|token| {
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            let oauth = UploadAuthorization::OAuth(digest);
+            if let Some(principal) = oauth.principal(&state) {
+                return Some((principal, oauth));
+            }
+            let control =
+                UploadAuthorization::Control(digest.iter().map(|b| format!("{b:02x}")).collect());
+            control.principal(&state).map(|p| (p, control))
         });
-        let Some(principal) = principal else {
+        let Some((principal, source)) = authorized else {
             return unauthorized(state.auth.as_ref());
         };
         request.extensions_mut().insert(principal);
-    } else if let Some(rejection) = authorize(request.headers(), state.auth.as_ref()) {
-        return rejection;
+        request.extensions_mut().insert(source);
+    } else {
+        if let Some(rejection) = authorize(request.headers(), state.auth.as_ref()) {
+            return rejection;
+        }
+        let source = if state.auth.enabled {
+            let bearer = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_bearer);
+            let Some(bearer) = bearer else {
+                return unauthorized(state.auth.as_ref());
+            };
+            let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
+            if state
+                .auth
+                .oauth
+                .as_ref()
+                .is_some_and(|oauth| oauth.accepts_by_digest(&digest))
+            {
+                UploadAuthorization::OAuth(digest)
+            } else {
+                UploadAuthorization::Legacy(digest)
+            }
+        } else {
+            UploadAuthorization::Local
+        };
+        request.extensions_mut().insert(source);
     }
     next.run(request).await
+}
+
+/// Validate an upload-only bearer for the fixed PUT /upload route. MCP auth
+/// never consults UploadStore, and ordinary user bearers cannot select a grant.
+pub(crate) fn authorize_upload_grant(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(String, Option<deep_obsidian_control::Principal>), Response> {
+    if let Some(rejection) = validate_origin(headers, state.auth.as_ref()) {
+        return Err(rejection);
+    }
+    let grant = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer)
+        .and_then(|token| token.strip_prefix("upload_"));
+    let authorized = grant.and_then(|secret| {
+        let owner = state.uploads.grant_owner(secret)?;
+        let principal = match owner {
+            Some((user_id, version)) if state.multiuser_enabled() => Some(
+                state
+                    .control
+                    .as_ref()?
+                    .principal(&user_id, version)
+                    .ok()??,
+            ),
+            None if !state.multiuser_enabled() => None,
+            _ => return None,
+        };
+        Some((secret.to_owned(), principal))
+    });
+    authorized.ok_or_else(|| unauthorized(state.auth.as_ref()))
 }
 
 fn unauthorized(auth: &AuthState) -> Response {

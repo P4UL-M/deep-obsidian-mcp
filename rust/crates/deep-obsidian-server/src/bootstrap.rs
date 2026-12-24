@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::IntoResponse;
@@ -228,9 +228,10 @@ async fn ready_handler(State(state): State<AppState>) -> axum::response::Respons
 async fn mcp_handler(
     State(state): State<AppState>,
     principal: Option<axum::Extension<deep_obsidian_control::Principal>>,
+    upload_authorization: Option<axum::Extension<crate::auth::UploadAuthorization>>,
     Json(request): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    let state = if state.multiuser_enabled() {
+    let mut state = if state.multiuser_enabled() {
         match principal.and_then(|p| state.for_principal(p.0).ok()) {
             Some(state) => state,
             None => {
@@ -244,6 +245,7 @@ async fn mcp_handler(
     } else {
         state
     };
+    state.upload_authorization = upload_authorization.map(|source| source.0);
     match handle_request(state, request).await {
         Ok(Some(response)) => (StatusCode::OK, Json(response)).into_response(),
         Ok(None) => (StatusCode::NO_CONTENT, Json(Value::Null)).into_response(),
@@ -261,18 +263,32 @@ async fn mcp_handler(
     }
 }
 
-pub(crate) async fn upload_handler(
+pub(crate) async fn grant_upload_handler(
     State(state): State<AppState>,
-    AxumPath(token): AxumPath<String>,
-    principal: Option<axum::Extension<deep_obsidian_control::Principal>>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> axum::response::Response {
+    match crate::auth::authorize_upload_grant(&state, &headers) {
+        Ok((secret, principal)) => upload_handler(state, secret, principal, body)
+            .await
+            .into_response(),
+        Err(rejection) => rejection,
+    }
+}
+
+async fn upload_handler(
+    state: AppState,
+    token: String,
+    principal: Option<deep_obsidian_control::Principal>,
     body: Body,
 ) -> impl IntoResponse {
     use crate::uploads::{
         commit_staged_via_backend, stage_stream_via_backend, ClaimError, CommitError,
     };
     let state = state.current();
-    let principal = principal.map(|p| p.0);
-    if !state.uploads.owner_matches(&token, principal.as_ref()) {
+    if !state.uploads.owner_matches(&token, principal.as_ref())
+        || !state.uploads.source_valid(&token, &state)
+    {
         return (StatusCode::FORBIDDEN, "invalid upload token").into_response();
     }
     let state = if state.multiuser_enabled() {
@@ -313,14 +329,22 @@ pub(crate) async fn upload_handler(
     // routed request. The path is rewritten to be mount-relative here, exactly as
     // `VaultRouter::execute` would.
     let (backend, dest_path) = match state.router.resolve(&pending.dest_path) {
-        Ok(resolved) => (
-            resolved.mount.backend.clone(),
-            resolved.backend_relative_path.clone(),
-        ),
-        // A minted token always named a routable path (the mint validates it
-        // through the router), so this is unreachable. Report it as an invalid
-        // token rather than leaking anything about the mount table.
-        Err(_) => {
+        Ok(resolved)
+            if state.uploads.destination_matches(
+                &token,
+                &resolved.mount.id,
+                &resolved.mount.backend.storage_id(),
+                &resolved.backend_relative_path,
+            ) =>
+        {
+            (
+                resolved.mount.backend.clone(),
+                resolved.backend_relative_path.clone(),
+            )
+        }
+        // A mount may have changed since minting. Never rebind a grant to
+        // a different storage destination or disclose mount details.
+        _ => {
             return (StatusCode::FORBIDDEN, "invalid upload token").into_response();
         }
     };
@@ -401,8 +425,11 @@ pub(crate) async fn upload_handler(
     // Dropping the request's JoinHandle detaches this work instead of unlocking
     // while a blocking filesystem operation or remote call is still running.
     let commit_response = match tokio::spawn(async move {
-        let result =
-            commit_staged_via_backend(backend, dest_path, staged_handle, expected_hash).await;
+        let result = if state.uploads.source_valid(&token, &state) {
+            commit_staged_via_backend(backend, dest_path, staged_handle, expected_hash).await
+        } else {
+            Err(CommitError::EscapesVault)
+        };
         if result.is_ok() {
             claim.consume();
         }
@@ -457,11 +484,43 @@ pub(crate) async fn upload_handler(
 /// configured host is a wildcard bind (`0.0.0.0` / `::`), present a loopback
 /// address instead so the minted URL is actually dialable.
 fn upload_base_url(config: &ResolvedServiceConfig) -> String {
+    if let Some(origin) = &config.http.public_origin {
+        return origin.clone();
+    }
+    // OAuth issuer is an operator-configured, validated public origin.
+    if let Some(oauth) = &config.auth.oauth {
+        return oauth.issuer_url.clone();
+    }
     let host = match config.http.host.as_str() {
         "0.0.0.0" | "::" => "127.0.0.1",
         other => other,
     };
     format!("http://{}:{}", host, config.http.port)
+}
+
+pub(crate) fn http_router(config: &ResolvedServiceConfig, state: AppState) -> Router {
+    // The upload route alone accepts an upload grant. MCP always requires
+    // its original authentication; health/readiness remain open.
+    let protected = Router::new()
+        .route(config.http.mcp_path.as_str(), post(mcp_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::require_auth,
+        ));
+    let mut router = Router::new()
+        .route(config.http.health_path.as_str(), get(health_handler))
+        .merge(protected)
+        .route(
+            "/upload",
+            put(grant_upload_handler).layer(axum::extract::DefaultBodyLimit::disable()),
+        );
+    if config.http.health_path != "/readyz" {
+        router = router.route("/readyz", get(ready_handler));
+    }
+    if state.auth.oauth.is_some() {
+        router = router.merge(crate::oauth::routes(&config.http.mcp_path));
+    }
+    router.with_state(state)
 }
 
 pub async fn run_http_service(
@@ -556,30 +615,7 @@ readiness reports it as such",
     let control = crate::control::start(&state).map_err(io::Error::other)?;
     let live_state = state.clone();
 
-    // Protected routes share an auth/origin middleware layer; health and
-    // readiness are intentionally left open for liveness probes.
-    let protected = Router::new()
-        .route(config.http.mcp_path.as_str(), post(mcp_handler))
-        .route(
-            "/upload/{token}",
-            // Disable axum's default 2MB body limit; our own per-token
-            // `max_bytes` cap (enforced while streaming) is the sole authority.
-            put(upload_handler).layer(axum::extract::DefaultBodyLimit::disable()),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::auth::require_auth,
-        ));
-    let mut router = Router::new()
-        .route(config.http.health_path.as_str(), get(health_handler))
-        .merge(protected);
-    if config.http.health_path != "/readyz" {
-        router = router.route("/readyz", get(ready_handler));
-    }
-    if state.auth.oauth.is_some() {
-        router = router.merge(crate::oauth::routes(&config.http.mcp_path));
-    }
-    let router = router.with_state(state);
+    let router = http_router(&config, state);
 
     let addr: SocketAddr = format!("{}:{}", config.http.host, config.http.port)
         .parse()
@@ -752,14 +788,9 @@ mod tests {
         let token = fixture.token.clone();
         let task_state = state.clone();
         let upload = tokio::spawn(async move {
-            upload_handler(
-                State(task_state),
-                AxumPath(token),
-                None,
-                Body::from("# Doc\n\nuploaded\n"),
-            )
-            .await
-            .into_response()
+            upload_handler(task_state, token, None, Body::from("# Doc\n\nuploaded\n"))
+                .await
+                .into_response()
         });
         fixture.staged.await.unwrap();
         upload.abort();
@@ -789,14 +820,9 @@ mod tests {
         let token = fixture.token.clone();
         let task_state = state.clone();
         let upload = tokio::spawn(async move {
-            upload_handler(
-                State(task_state),
-                AxumPath(token),
-                None,
-                Body::from("# Doc\n\nuploaded\n"),
-            )
-            .await
-            .into_response()
+            upload_handler(task_state, token, None, Body::from("# Doc\n\nuploaded\n"))
+                .await
+                .into_response()
         });
         fixture.committing.await.unwrap();
         upload.abort();
@@ -829,6 +855,361 @@ mod tests {
         std::fs::remove_dir_all(fixture.root).unwrap();
     }
 
+    #[test]
+    fn upload_origin_uses_explicit_origin_then_oauth_issuer_then_local_bind() {
+        let mut config = config_with("0.0.0.0", true);
+        assert_eq!(upload_base_url(&config), "http://127.0.0.1:4100");
+        config.auth.oauth =
+            Some(serde_json::from_value(json!({"issuerUrl":"https://issuer.example"})).unwrap());
+        assert_eq!(upload_base_url(&config), "https://issuer.example");
+        config.http.public_origin = Some("https://proxy.example".into());
+        assert_eq!(upload_base_url(&config), "https://proxy.example");
+    }
+
+    #[tokio::test]
+    async fn classic_authenticated_upload_uses_the_same_grant_surface() {
+        let root = std::env::temp_dir().join(format!("dob-upload-classic-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vault")).unwrap();
+        let mut config = config_with("127.0.0.1", true);
+        config.vault_path = Some(root.join("vault"));
+        config.index_dir = root.join("index");
+        config.auto_reindex.enabled = false;
+        let backends = MountBackends::build(&config);
+        let runtimes = MountRuntimes::new(&config, &backends);
+        use sha2::Digest;
+        let state = AppState::with_backends(config.clone(), runtimes, &backends)
+            .with_upload_base(upload_base_url(&config))
+            .with_auth(AuthState {
+                enabled: true,
+                token: Some(SecretString::new("classic-test-secret".into())),
+                oauth: None,
+                allowed_origins: Arc::new(vec![]),
+            });
+        let router = http_router(&config, state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mcp_url = format!("http://{addr}/mcp");
+        let upload_url = format!("http://{addr}/upload");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"request_vault_upload","arguments":{"path":"fixed.bin"}}});
+        let denied = client.post(&mcp_url).json(&request).send().await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let minted: Value = client
+            .post(&mcp_url)
+            .bearer_auth("classic-test-secret")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let grant = &minted["result"]["structuredContent"];
+        assert_eq!(grant["uploadUrl"], "http://127.0.0.1:4100/upload");
+        let auth = grant["uploadHeaders"]["Authorization"].as_str().unwrap();
+        assert!(!minted.to_string().contains("classic-test-secret"));
+        let wrong = client
+            .put(&upload_url)
+            .bearer_auth("classic-test-secret")
+            .body("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let ok = client
+            .put(&upload_url)
+            .header("Authorization", auth)
+            .body("classic bytes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read(root.join("vault/fixed.bin")).unwrap(),
+            b"classic bytes"
+        );
+        let replay = client
+            .put(&upload_url)
+            .header("Authorization", auth)
+            .body("replay")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        // Mint low-limit and expired grants through the same bounded store.
+        let resolved = state.router.resolve("limited.bin").unwrap();
+        let (mount, storage, relative) = (
+            resolved.mount.id.clone(),
+            resolved.mount.backend.storage_id(),
+            resolved.backend_relative_path.clone(),
+        );
+        let digest: [u8; 32] = sha2::Sha256::digest(b"classic-test-secret").into();
+        let now = std::time::SystemTime::now();
+        let issue = |expiry: std::time::SystemTime| {
+            state
+                .uploads
+                .mint_bound(
+                    crate::uploads::PendingUpload {
+                        dest_path: "limited.bin".into(),
+                        expected_hash: None,
+                        max_bytes: 3,
+                        expires_at: expiry,
+                        in_flight: false,
+                    },
+                    None,
+                    crate::auth::UploadAuthorization::Legacy(digest),
+                    mount.clone(),
+                    storage.clone(),
+                    relative.clone(),
+                )
+                .unwrap()
+        };
+        let limited = issue(now + crate::uploads::TOKEN_TTL);
+        let too_large = client
+            .put(&upload_url)
+            .bearer_auth(format!("upload_{limited}"))
+            .body("four")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!root.join("vault/limited.bin").exists());
+        let expired = issue(now - std::time::Duration::from_secs(1));
+        let expired = client
+            .put(&upload_url)
+            .bearer_auth(format!("upload_{expired}"))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::GONE);
+        assert!(!root.join("vault/limited.bin").exists());
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn multiuser_remote_upload_grant_is_scoped_and_single_use() {
+        use deep_obsidian_control::{ControlStore, Grant, InitialUser, Role};
+        use reqwest::StatusCode as HttpStatus;
+        use secrecy::ExposeSecret;
+
+        let root = std::env::temp_dir().join(format!("dob-upload-http-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vault")).unwrap();
+        let mut config = config_with("127.0.0.1", true);
+        config.vault_path = Some(root.join("vault"));
+        config.index_dir = root.join("index");
+        config.auto_reindex.enabled = false;
+        config.http.public_origin = Some("https://proxy.example".into());
+        let backends = MountBackends::build(&config);
+        let runtimes = MountRuntimes::new(&config, &backends);
+        let mut state = AppState::with_backends(config.clone(), runtimes, &backends)
+            .with_upload_base(upload_base_url(&config));
+        let store = ControlStore::open(root.join("control.sqlite")).unwrap();
+        let generated = store
+            .enable(
+                &[
+                    InitialUser {
+                        name: "owner".into(),
+                        default_mount: Some("vault".into()),
+                        grants: vec![Grant {
+                            mount_id: "vault".into(),
+                            role: Role::Owner,
+                        }],
+                    },
+                    InitialUser {
+                        name: "editor".into(),
+                        default_mount: Some("vault".into()),
+                        grants: vec![Grant {
+                            mount_id: "vault".into(),
+                            role: Role::Editor,
+                        }],
+                    },
+                ],
+                &["vault".into()],
+            )
+            .unwrap();
+        let owner = store
+            .authenticate("owner", generated[0].password.expose_secret())
+            .unwrap()
+            .unwrap();
+        let editor = store
+            .authenticate("editor", generated[1].password.expose_secret())
+            .unwrap()
+            .unwrap();
+        let owner_session = store.create_session(&owner, 3600).unwrap();
+        let editor_session = store.create_session(&editor, 3600).unwrap();
+        state.control = Some(store.clone());
+        let router = http_router(&config, state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mcp_url = format!("http://{addr}/mcp");
+        let mint = |path: &str, session: &str| {
+            client.post(&mcp_url).bearer_auth(session).json(&json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"request_vault_upload", "arguments":{"path":path}}
+            }))
+        };
+
+        let minted: Value = mint("upload.bin", owner_session.expose_secret())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let grant = &minted["result"]["structuredContent"];
+        let public_url = grant["uploadUrl"].as_str().expect("public upload URL");
+        assert_eq!(public_url, "https://proxy.example/upload");
+        let authorization = grant["uploadHeaders"]["Authorization"].as_str().unwrap();
+        assert!(authorization.starts_with("Bearer upload_"));
+        assert!(!public_url.contains(authorization));
+        let local_url = format!("http://{addr}/upload");
+
+        let missing = client
+            .put(&local_url)
+            .body("no credential")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), HttpStatus::UNAUTHORIZED);
+        let wrong_user = client
+            .put(&local_url)
+            .bearer_auth(editor_session.expose_secret())
+            .body("wrong user")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_user.status(), HttpStatus::UNAUTHORIZED);
+        let wrong_grant = client
+            .put(&local_url)
+            .bearer_auth("upload_invalid")
+            .body("wrong grant")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_grant.status(), HttpStatus::UNAUTHORIZED);
+        let bad_origin = client
+            .put(&local_url)
+            .header("Authorization", authorization)
+            .header("Origin", "https://untrusted.example")
+            .body("bad origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), HttpStatus::FORBIDDEN);
+        let not_mcp = client
+            .post(&mcp_url)
+            .header("Authorization", authorization)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mcp.status(), HttpStatus::UNAUTHORIZED);
+        assert!(!root.join("vault/upload.bin").exists());
+
+        let bytes = vec![0x5a; 3 * 1024 * 1024];
+        let success = client
+            .put(format!("{local_url}?path=other.bin"))
+            .header("Authorization", authorization)
+            .header("X-Upload-Path", "another.bin")
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        let status = success.status();
+        assert_eq!(status, HttpStatus::OK, "{}", success.text().await.unwrap());
+        assert_eq!(std::fs::read(root.join("vault/upload.bin")).unwrap(), bytes);
+        assert!(!root.join("vault/other.bin").exists());
+        assert!(!root.join("vault/another.bin").exists());
+        let reused = client
+            .put(&local_url)
+            .header("Authorization", authorization)
+            .body("overwrite")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reused.status(), HttpStatus::UNAUTHORIZED);
+        assert_eq!(std::fs::read(root.join("vault/upload.bin")).unwrap(), bytes);
+
+        let other: Value = mint("revoked.bin", editor_session.expose_secret())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let other = &other["result"]["structuredContent"];
+        assert_eq!(other["uploadUrl"], public_url);
+        let other_auth = other["uploadHeaders"]["Authorization"].as_str().unwrap();
+        assert_ne!(other_auth, authorization);
+        store.revoke("editor", "vault").unwrap();
+        let revoked = client
+            .put(&local_url)
+            .header("Authorization", other_auth)
+            .body("revoked")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), HttpStatus::FORBIDDEN);
+        assert!(!root.join("vault/revoked.bin").exists());
+
+        let logout_session = store.create_session(&owner, 3600).unwrap();
+        let logout: Value = mint("logged-out.bin", logout_session.expose_secret())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let logout = &logout["result"]["structuredContent"];
+        assert_eq!(logout["uploadUrl"], public_url);
+        let logout_auth = logout["uploadHeaders"]["Authorization"].as_str().unwrap();
+        store
+            .revoke_session(logout_session.expose_secret())
+            .unwrap();
+        let logged_out = client
+            .put(&local_url)
+            .header("Authorization", logout_auth)
+            .body("logged out")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logged_out.status(), HttpStatus::FORBIDDEN);
+        assert!(!root.join("vault/logged-out.bin").exists());
+
+        // Grants retain the credential generation; password rotation invalidates them.
+        let rotated: Value = mint("rotated.bin", owner_session.expose_secret())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rotated = &rotated["result"]["structuredContent"];
+        assert_eq!(rotated["uploadUrl"], public_url);
+        let rotated_auth = rotated["uploadHeaders"]["Authorization"].as_str().unwrap();
+        store.rotate_password("owner").unwrap();
+        let response = client
+            .put(&local_url)
+            .header("Authorization", rotated_auth)
+            .body("rotated")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), HttpStatus::UNAUTHORIZED);
+        assert!(!root.join("vault/rotated.bin").exists());
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn config_with(host: &str, auth_enabled: bool) -> ResolvedServiceConfig {
         ResolvedServiceConfig {
             freshness: Default::default(),
@@ -840,6 +1221,7 @@ mod tests {
             transport: TransportMode::Http,
             stdio_mode: StdioMode::Auto,
             http: HttpConfig {
+                public_origin: None,
                 host: host.to_string(),
                 port: 4100,
                 mcp_path: "/mcp".to_string(),
