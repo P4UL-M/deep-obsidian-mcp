@@ -153,7 +153,7 @@ async fn real_http_legacy_bearer_and_mcp_api_remain_unchanged() {
     assert_eq!(
         server
             .client
-            .put(format!("{}/upload/unknown", server.base))
+            .put(format!("{}/upload", server.base))
             .send()
             .await
             .unwrap()
@@ -288,10 +288,22 @@ async fn real_http_oauth_discovery_consent_mcp_and_binary_upload() {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
-        let uploaded = server
+        let wrong_bearer = server
             .client
             .put(url)
             .bearer_auth(bearer)
+            .body("no grant")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_bearer.status(), StatusCode::UNAUTHORIZED);
+        let uploaded = server
+            .client
+            .put(url)
+            .header(
+                header::AUTHORIZATION,
+                body["uploadHeaders"]["Authorization"].as_str().unwrap(),
+            )
             .body("binary-test")
             .send()
             .await
@@ -600,11 +612,16 @@ async fn multiuser_cli_activation_oauth_rotation_revocation_and_classic_transiti
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_user.status(), StatusCode::FORBIDDEN);
+    assert_eq!(wrong_user.status(), StatusCode::UNAUTHORIZED);
     let uploaded = server
         .client
         .put(url)
-        .bearer_auth(owner_access)
+        .header(
+            header::AUTHORIZATION,
+            minted["result"]["structuredContent"]["uploadHeaders"]["Authorization"]
+                .as_str()
+                .unwrap(),
+        )
         .body("owner bytes")
         .send()
         .await
@@ -644,7 +661,12 @@ async fn multiuser_cli_activation_oauth_rotation_revocation_and_classic_transiti
     let revoked = server
         .client
         .put(url)
-        .bearer_auth(owner_access)
+        .header(
+            header::AUTHORIZATION,
+            minted["result"]["structuredContent"]["uploadHeaders"]["Authorization"]
+                .as_str()
+                .unwrap(),
+        )
         .body("revoked bytes")
         .send()
         .await

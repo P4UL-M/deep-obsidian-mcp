@@ -278,7 +278,14 @@ client --TLS--> caddy/traefik/nginx --plain HTTP--> deep-obsidian:4100
 Keep the bearer token on regardless: the proxy protects the transport, the token
 decides who may talk to the vault. Two proxy details that matter here — pass the
 `Authorization` header through untouched, and do not buffer request bodies
-aggressively if you use vault uploads (`PUT /upload/{token}` streams).
+aggressively if you use vault uploads (`PUT /upload` streams).
+
+For public uploads, route `/upload` to the same service and configure
+`http.publicOrigin` (an HTTPS origin, without a path). If it is omitted,
+the existing OAuth `auth.oauth.issuerUrl` is used when configured; otherwise
+the direct bind address remains the local default. Neither `Host` nor
+`X-Forwarded-Host` can override this origin. Pass the Authorization header
+through; do not log it or the response body of the mint tool.
 
 ## Running one-off commands
 

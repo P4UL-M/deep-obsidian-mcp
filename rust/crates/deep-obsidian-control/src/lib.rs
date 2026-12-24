@@ -521,11 +521,16 @@ impl ControlStore {
         Ok(token)
     }
     pub fn session(&self, token: &str) -> Result<Option<Principal>> {
+        self.session_by_digest(&token_digest(token))
+    }
+
+    /// Revalidate a previously authenticated session without retaining its bearer.
+    pub fn session_by_digest(&self, digest: &str) -> Result<Option<Principal>> {
         let c = self.lock()?;
         if !enabled_in(&c)? {
             return Ok(None);
         }
-        let value=c.query_row("SELECT u.id,u.name,u.generation,u.default_mount FROM control_sessions s JOIN control_users u ON u.id=s.user_id AND u.generation=s.generation WHERE s.digest=?1 AND s.expires>?2",params![token_digest(token),now()],|r|Ok(Principal{user_id:r.get(0)?,name:r.get(1)?,credential_version:r.get(2)?,default_mount:r.get(3)?})).optional()?;
+        let value=c.query_row("SELECT u.id,u.name,u.generation,u.default_mount FROM control_sessions s JOIN control_users u ON u.id=s.user_id AND u.generation=s.generation WHERE s.digest=?1 AND s.expires>?2",params![digest,now()],|r|Ok(Principal{user_id:r.get(0)?,name:r.get(1)?,credential_version:r.get(2)?,default_mount:r.get(3)?})).optional()?;
         Ok(value)
     }
     pub fn revoke_session(&self, token: &str) -> Result<()> {

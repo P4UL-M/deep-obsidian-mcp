@@ -232,7 +232,14 @@ must either declare the argument that fetches them or offer no cursor at all.
   is a raw `PUT` with no MCP arguments, and line counts are meaningless for
   bytes.
 - **`request_vault_upload`** — for binary or large non-markdown files, returns a
-  short-lived capability URL to `PUT` the bytes to.
+  fixed `PUT /upload` URL and `uploadHeaders.Authorization`, an upload-only
+  bearer credential (not the original OAuth/service token). The same surface
+  applies in classic and multiuser modes. The grant is bound to the issuing
+  authorization, destination mount and path, and size/hash constraints.
+  Current permissions are checked again when accepting and committing the
+  upload. A completed write consumes the grant; a new request must claim it
+  within five minutes. Treat the header and generated command as secrets.
+  Use the new returned `curlExample` rather than the old token-in-URL format.
 - **`list_children`** — inspect real vault structure instead of inferring it from
   search (`foldersOnly:true` lists only subfolders).
 - **`upsert_session_note`** accepts either:

@@ -38,6 +38,7 @@ impl AppState {
             return self.clone();
         };
         state.live = self.live.clone();
+        state.upload_authorization = self.upload_authorization.clone();
         state.access = self.access.as_ref().map(|access| crate::multiuser::Access {
             principal: access.principal.clone(),
             original_router: state.router.clone(),

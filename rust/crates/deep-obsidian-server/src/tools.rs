@@ -1385,7 +1385,7 @@ fn tool_definitions(
         },
         ToolDefinition {
             name: "request_vault_upload".to_string(),
-            description: "Mint a short-lived, single-use upload URL for a binary file too large to inline as base64. Bytes are uploaded out-of-band (e.g. via curl) to the returned URL, which writes them to the bound vault path. Requires the HTTP service transport.".to_string(),
+            description: "Mint a short-lived, single-use upload credential for a binary file too large to inline as base64. PUT the bytes out-of-band to the returned fixed URL with the returned Authorization header (or use curlExample). Writes only the bound vault path. Requires the HTTP service transport.".to_string(),
             annotations: Some(tool_annotations(false, Some(false), Some(false))),
             execution: Some(json!({"taskSupport":"forbidden"})),
             input_schema: object_schema(
@@ -5808,25 +5808,57 @@ async fn call_tool_inner(
                 .execute(BackendRequest::sweep_orphan_staging_files())
                 .await;
             let expires_at = std::time::SystemTime::now() + crate::uploads::TOKEN_TTL;
-            let token = state.uploads.mint(crate::uploads::PendingUpload {
+            let pending = crate::uploads::PendingUpload {
                 dest_path: path.clone(),
                 expected_hash: expected_hash.clone(),
                 max_bytes: crate::uploads::DEFAULT_MAX_UPLOAD_BYTES,
                 expires_at,
                 in_flight: false,
-            })?;
-            if let Some(access) = &state.access {
-                state.uploads.bind_owner(&token, &access.principal);
+            };
+            let authorization = state
+                .upload_authorization
+                .clone()
+                .or_else(|| {
+                    // In-process local tests have no HTTP middleware. Real HTTP mint
+                    // requests always carry a proof from require_auth.
+                    (!state.multiuser_enabled() && !state.auth.enabled)
+                        .then_some(crate::auth::UploadAuthorization::Local)
+                })
+                .ok_or("upload requires an authenticated HTTP session")?;
+            let source_current = match state.access.as_ref() {
+                Some(access) => authorization.matches(
+                    state,
+                    &access.principal.user_id,
+                    access.principal.credential_version,
+                ),
+                None => authorization.valid_for_classic(state),
+            };
+            if !source_current {
+                return Err("upload requires a current authorization".to_string());
             }
-            let upload_url = format!("{}/upload/{}", base.trim_end_matches('/'), token);
-            Ok(json_text_result(json!({
+            let resolved = state.router.resolve(&path).map_err(|_| "access denied")?;
+            let secret = state.uploads.mint_bound(
+                pending,
+                state.access.as_ref().map(|access| &access.principal),
+                authorization,
+                resolved.mount.id.clone(),
+                resolved.mount.backend.storage_id(),
+                resolved.backend_relative_path.clone(),
+            )?;
+            let credential = format!("upload_{secret}");
+            let upload_url = format!("{}/upload", base.trim_end_matches('/'));
+            let payload = json!({
                 "uploadUrl": upload_url,
                 "expiresAt": crate::uploads::expires_at_epoch(expires_at),
                 "maxBytes": crate::uploads::DEFAULT_MAX_UPLOAD_BYTES,
                 "path": path,
                 "mimeType": mime_type,
-                "curlExample": format!("curl -X PUT --data-binary @YOUR_FILE \"{}\"", upload_url),
-            })))
+                "uploadHeaders": {"Authorization": format!("Bearer {credential}")},
+                "curlExample": format!(
+                    "curl -X PUT -H 'Authorization: Bearer {credential}' --data-binary @YOUR_FILE \"{upload_url}\""
+                ),
+            });
+            Ok(json_text_result(payload))
         }
         "upsert_session_note" => {
             let explicit_path = optional_string_arg(arguments, "path");
@@ -6182,6 +6214,7 @@ mod tests {
             transport: TransportMode::Http,
             stdio_mode: StdioMode::Auto,
             http: HttpConfig {
+                public_origin: None,
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mcp_path: "/mcp".to_string(),
@@ -7085,15 +7118,14 @@ mod tests {
         )
         .await
         .expect("mint should succeed");
-        let upload_url = minted.structured_content["uploadUrl"]
+        let authorization = minted.structured_content["uploadHeaders"]["Authorization"]
             .as_str()
-            .expect("uploadUrl present")
+            .expect("upload grant")
             .to_string();
-        let token = upload_url.rsplit('/').next().unwrap().to_string();
 
         // Stand up the upload route on a real listener.
         let router = Router::new()
-            .route("/upload/{token}", put(crate::bootstrap::upload_handler))
+            .route("/upload", put(crate::bootstrap::grant_upload_handler))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -7103,10 +7135,11 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let real_url = format!("http://{}/upload/{}", addr, token);
+        let real_url = format!("http://{}/upload", addr);
         let client = reqwest::Client::new();
         let response = client
             .put(&real_url)
+            .header("Authorization", &authorization)
             .body(b"binary-payload-bytes".to_vec())
             .send()
             .await
@@ -7124,23 +7157,25 @@ mod tests {
             content_hash(b"binary-payload-bytes")
         );
 
-        // Reusing the consumed token is rejected (403).
+        // Reusing the consumed token is rejected (401).
         let reuse = client
             .put(&real_url)
+            .header("Authorization", &authorization)
             .body(b"again".to_vec())
             .send()
             .await
             .expect("reuse request");
-        assert_eq!(reuse.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(reuse.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // An unknown token is also rejected (403), no info leak.
+        // An unknown token is also rejected (401), no info leak.
         let unknown = client
-            .put(format!("http://{}/upload/deadbeef", addr))
+            .put(&real_url)
+            .bearer_auth("upload_deadbeef")
             .body(b"x".to_vec())
             .send()
             .await
             .expect("unknown request");
-        assert_eq!(unknown.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(unknown.status(), reqwest::StatusCode::UNAUTHORIZED);
 
         server.abort();
     }
@@ -7162,18 +7197,15 @@ mod tests {
         )
         .await
         .expect("mint should succeed");
-        let token = minted.structured_content["uploadUrl"]
+        let authorization = minted.structured_content["uploadHeaders"]["Authorization"]
             .as_str()
-            .unwrap()
-            .rsplit('/')
-            .next()
-            .unwrap()
+            .expect("upload grant")
             .to_string();
 
         let router = Router::new()
             .route(
-                "/upload/{token}",
-                put(crate::bootstrap::upload_handler).layer(DefaultBodyLimit::disable()),
+                "/upload",
+                put(crate::bootstrap::grant_upload_handler).layer(DefaultBodyLimit::disable()),
             )
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7186,7 +7218,8 @@ mod tests {
         let payload = vec![0x5au8; 3 * 1024 * 1024];
         let client = reqwest::Client::new();
         let response = client
-            .put(format!("http://{}/upload/{}", addr, token))
+            .put(format!("http://{}/upload", addr))
+            .header("Authorization", &authorization)
             .body(payload.clone())
             .send()
             .await
@@ -7280,6 +7313,7 @@ mod tests {
             rg_available: false,
             uploads: crate::uploads::UploadStore::new(),
             upload_base: None,
+            upload_authorization: None,
             control: None,
             access: None,
         };

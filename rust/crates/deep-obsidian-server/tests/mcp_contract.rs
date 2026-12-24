@@ -120,6 +120,7 @@ impl Fixture {
             transport: TransportMode::Http,
             stdio_mode: StdioMode::Auto,
             http: HttpConfig {
+                public_origin: None,
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mcp_path: "/mcp".to_string(),
@@ -258,8 +259,8 @@ fn normalize_string(key: Option<&str>, text: &str, scrub: &[String]) -> Value {
     }
 
     // Upload capability tokens are randomly generated per mint. They appear
-    // both bare in the URL and embedded in the copy-pasteable curl example.
-    if matches!(key, Some("uploadUrl") | Some("curlExample")) {
+    // in the Authorization header and embedded in the curl example.
+    if matches!(key, Some("Authorization") | Some("curlExample")) {
         scrubbed = mask_upload_token(&scrubbed);
     }
 
@@ -278,18 +279,18 @@ fn normalize_string(key: Option<&str>, text: &str, scrub: &[String]) -> Value {
     json!(scrubbed)
 }
 
-/// Replace everything after the last `/upload/` segment up to the closing quote
-/// (or end of string) with a placeholder.
+/// Mask the random upload bearer without masking the fixed URL.
 fn mask_upload_token(text: &str) -> String {
-    const MARKER: &str = "/upload/";
-    let Some(start) = text.rfind(MARKER) else {
+    const MARKER: &str = "Bearer upload_";
+    let Some(start) = text.find(MARKER) else {
         return text.to_string();
     };
     let token_start = start + MARKER.len();
-    let token_end = text[token_start..]
-        .find('"')
-        .map(|offset| token_start + offset)
-        .unwrap_or(text.len());
+    let token_end = token_start
+        + text[token_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
     format!("{}<TOKEN>{}", &text[..token_start], &text[token_end..])
 }
 
@@ -1278,16 +1279,20 @@ async fn request_vault_upload_is_frozen() {
     );
 
     // The token is a real capability: it must be unguessable, i.e. a second
-    // mint yields a different URL. (The snapshot masks it.)
+    // mint yields a different bearer at the same fixed URL. (The snapshot masks it.)
     let reissued = tool_call(
         &http_state,
         "request_vault_upload",
         json!({"path": "Artifacts/upload.png", "mimeType": "image/png"}),
     )
     .await;
-    assert_ne!(
+    assert_eq!(
         issued["result"]["structuredContent"]["uploadUrl"],
         reissued["result"]["structuredContent"]["uploadUrl"],
+    );
+    assert_ne!(
+        issued["result"]["structuredContent"]["uploadHeaders"]["Authorization"],
+        reissued["result"]["structuredContent"]["uploadHeaders"]["Authorization"],
         "each mint must issue a fresh token"
     );
 

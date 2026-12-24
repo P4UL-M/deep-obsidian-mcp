@@ -423,9 +423,20 @@ Send the token from your client:
 Authorization: Bearer <token>
 ```
 
-When enabled, `POST /mcp` and `PUT /upload/{token}` require the token;
-`/healthz` and `/readyz` stay open for liveness probes. A missing or invalid
-token gets `401` with a `WWW-Authenticate: Bearer` challenge.
+When enabled, `POST /mcp` requires the token. In all HTTP modes, mint a
+dedicated one-use upload credential via the authenticated MCP tool
+`request_vault_upload`, then send its `uploadHeaders.Authorization` on
+`PUT /upload` (the same URL for every file and user). The destination is
+bound at mint time and cannot be changed by the PUT. The ordinary service
+or OAuth bearer is not an upload credential. A missing or invalid credential
+gets `401` with a `WWW-Authenticate: Bearer` challenge.
+`/healthz` and `/readyz` stay open for liveness probes.
+
+Behind an HTTPS reverse proxy, set optional `http.publicOrigin` to the
+external origin (e.g. `https://obsidian.example.org`, no path/query/fragment)
+and route `PUT /upload` to the server. If unset, the validated OAuth
+`auth.oauth.issuerUrl` is used when configured, otherwise the direct bind
+address is used for local operation.
 
 Two guards reduce the chance of accidental exposure:
 

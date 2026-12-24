@@ -1524,6 +1524,7 @@ async fn finish_with_mount_table(
     candidate.stdio_mode = candidate.stdio_mode.or(Some(StdioMode::Auto));
     if let Some(port) = transport.port {
         let mut http = candidate.http.clone().unwrap_or(HttpConfigInput {
+            public_origin: None,
             host: None,
             port: None,
             mcp_path: None,

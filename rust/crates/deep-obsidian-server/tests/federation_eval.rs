@@ -887,6 +887,7 @@ impl Harness {
             transport: TransportMode::Http,
             stdio_mode: StdioMode::Auto,
             http: HttpConfig {
+                public_origin: None,
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 mcp_path: "/mcp".to_string(),
@@ -1579,6 +1580,7 @@ async fn a_mount_that_cannot_hold_artifacts_is_skipped_rather_than_reported_miss
         transport: TransportMode::Http,
         stdio_mode: StdioMode::Auto,
         http: HttpConfig {
+            public_origin: None,
             host: "127.0.0.1".to_string(),
             port: 0,
             mcp_path: "/mcp".to_string(),

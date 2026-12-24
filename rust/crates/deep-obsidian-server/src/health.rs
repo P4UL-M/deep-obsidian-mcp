@@ -614,6 +614,7 @@ mod tests {
             transport: TransportMode::Http,
             stdio_mode: StdioMode::Newline,
             http: HttpConfig {
+                public_origin: None,
                 host: "127.0.0.1".to_string(),
                 port: 4100,
                 mcp_path: "/mcp".to_string(),

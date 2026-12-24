@@ -1,5 +1,5 @@
 //! Out-of-band binary upload support: capability tokens and the streaming
-//! commit path used by the `PUT /upload/{token}` endpoint.
+//! commit path used by the `PUT /upload` endpoint.
 //!
 //! The bytes themselves are landed by the vault backend; what lives here is the
 //! capability-token store and the error taxonomy the HTTP endpoint maps to status
@@ -14,6 +14,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 use deep_obsidian_backend::{
     BackendError, BackendRequest, MutationRequest, MutationResponse, StagedUpload, UploadChunks,
@@ -67,8 +69,23 @@ pub enum ClaimError {
 /// Shared store of pending uploads, cloneable via the inner `Arc`.
 #[derive(Clone, Default)]
 pub struct UploadStore {
-    inner: Arc<Mutex<HashMap<String, PendingUpload>>>,
-    owners: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    inner: Arc<Mutex<HashMap<String, UploadEntry>>>,
+}
+
+/// Every upload is authenticated by an upload-only bearer on a fixed URL.
+/// Its digest is the entry key. Both classic and multiuser binds retain the
+/// issuing authorization and exact storage destination.
+struct UploadBinding {
+    owner: Option<(String, u64)>,
+    source: crate::auth::UploadAuthorization,
+    mount_id: String,
+    storage_id: String,
+    relative_path: String,
+}
+
+struct UploadEntry {
+    pending: PendingUpload,
+    binding: Option<UploadBinding>,
 }
 
 /// Release an abandoned request's claim, or consume it after the commit lands.
@@ -80,13 +97,13 @@ pub struct UploadClaim {
 
 impl UploadClaim {
     pub fn consume(self) {
-        self.store.consume(&self.token);
+        self.store.consume_key(&self.token);
     }
 }
 
 impl Drop for UploadClaim {
     fn drop(&mut self) {
-        self.store.release(&self.token);
+        self.store.release_key(&self.token);
     }
 }
 
@@ -97,60 +114,121 @@ impl UploadStore {
             pending,
             UploadClaim {
                 store: self.clone(),
-                token: token.to_string(),
+                token: grant_key(token),
             },
         ))
     }
-    pub fn bind_owner(&self, token: &str, principal: &deep_obsidian_control::Principal) {
-        // Mint purges expired tokens. Keep owner bindings bounded by that same
-        // outstanding-token set, without holding both locks simultaneously.
-        let active: std::collections::HashSet<_> = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        let mut owners = self.owners.lock().unwrap_or_else(|p| p.into_inner());
-        owners.retain(|key, _| active.contains(key));
-        if active.contains(token) {
-            owners.insert(
-                token.into(),
-                (principal.user_id.clone(), principal.credential_version),
-            );
+    /// Distinguish an unknown grant, a classic grant and a user-bound grant.
+    pub(crate) fn grant_owner(&self, secret: &str) -> Option<Option<(String, u64)>> {
+        let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Some(
+            map.get(&grant_key(secret))?
+                .binding
+                .as_ref()
+                .and_then(|b| b.owner.clone()),
+        )
+    }
+
+    pub(crate) fn source_valid(&self, secret: &str, state: &crate::mcp::AppState) -> bool {
+        let binding = {
+            let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = map.get(&grant_key(secret)) else {
+                return false;
+            };
+            entry
+                .binding
+                .as_ref()
+                .map(|b| (b.source.clone(), b.owner.clone()))
+        };
+        match binding {
+            Some((source, Some((id, version)))) => {
+                state.multiuser_enabled() && source.matches(state, &id, version)
+            }
+            Some((source, None)) => source.valid_for_classic(state),
+            // Internal local test fixtures, never produced by the HTTP mint.
+            None => !state.multiuser_enabled() && !state.auth.enabled,
         }
     }
+
     pub fn owner_matches(
         &self,
-        token: &str,
+        secret: &str,
         principal: Option<&deep_obsidian_control::Principal>,
     ) -> bool {
-        match self
-            .owners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(token)
-        {
-            Some((id, version)) => {
-                principal.is_some_and(|p| &p.user_id == id && p.credential_version == *version)
+        match self.grant_owner(secret) {
+            Some(Some((id, version))) => {
+                principal.is_some_and(|p| p.user_id == id && p.credential_version == version)
             }
-            None => principal.is_none(),
+            Some(None) => principal.is_none(),
+            None => false,
         }
     }
+
+    pub(crate) fn destination_matches(
+        &self,
+        secret: &str,
+        mount: &str,
+        storage: &str,
+        relative_path: &str,
+    ) -> bool {
+        let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&grant_key(secret)).is_some_and(|entry| {
+            entry.binding.as_ref().is_none_or(|binding| {
+                binding.mount_id == mount
+                    && binding.storage_id == storage
+                    && binding.relative_path == relative_path
+            })
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Lazily purge expired entries. Caller holds the lock.
-    fn purge_expired(map: &mut HashMap<String, PendingUpload>, now: SystemTime) {
-        map.retain(|_, pending| pending.in_flight || !pending.is_expired(now));
+    fn purge_expired(map: &mut HashMap<String, UploadEntry>, now: SystemTime) {
+        map.retain(|_, entry| entry.pending.in_flight || !entry.pending.is_expired(now));
     }
 
     /// Mint a new token bound to `pending`. Returns the token string.
     ///
     /// Errors (with a generic message) when the outstanding-token cap is reached.
+    #[cfg(test)]
     pub fn mint(&self, pending: PendingUpload) -> Result<String, String> {
         let token = random_token();
+        self.mint_entry(grant_key(&token), pending, None)?;
+        Ok(token)
+    }
+
+    /// Mint and bind atomically. The grant's digest identifies the request
+    /// internally, so the public URL contains no identifying information.
+    pub(crate) fn mint_bound(
+        &self,
+        pending: PendingUpload,
+        principal: Option<&deep_obsidian_control::Principal>,
+        source: crate::auth::UploadAuthorization,
+        mount_id: String,
+        storage_id: String,
+        relative_path: String,
+    ) -> Result<String, String> {
+        let secret = random_token();
+        let binding = UploadBinding {
+            owner: principal.map(|p| (p.user_id.clone(), p.credential_version)),
+            source,
+            mount_id,
+            storage_id,
+            relative_path,
+        };
+        self.mint_entry(grant_key(&secret), pending, Some(binding))?;
+        Ok(secret)
+    }
+
+    fn mint_entry(
+        &self,
+        token: String,
+        pending: PendingUpload,
+        binding: Option<UploadBinding>,
+    ) -> Result<(), String> {
         let now = SystemTime::now();
         let mut map = self
             .inner
@@ -160,8 +238,11 @@ impl UploadStore {
         if map.len() >= MAX_OUTSTANDING_TOKENS {
             return Err("too many outstanding upload tokens; retry later".to_string());
         }
-        map.insert(token.clone(), pending);
-        Ok(token)
+        if map.contains_key(&token) {
+            return Err("upload token collision; retry".to_string());
+        }
+        map.insert(token, UploadEntry { pending, binding });
+        Ok(())
     }
 
     /// Atomically claim a token for an in-flight upload.
@@ -170,6 +251,8 @@ impl UploadStore {
     /// token is rejected) and a snapshot of its binding is returned. The token is
     /// NOT removed yet — only a successful commit consumes it.
     pub fn claim(&self, token: &str) -> Result<PendingUpload, ClaimError> {
+        let key = grant_key(token);
+        let token = key.as_str();
         let now = SystemTime::now();
         let mut map = self
             .inner
@@ -179,8 +262,10 @@ impl UploadStore {
         // explicitly so an expired-but-present token reports `Expired` (410)
         // rather than `Unknown` (403). Orphan temp files (from a crashed
         // mid-stream process) are swept separately by the backend's staging sweep.
-        map.retain(|key, pending| key == token || pending.in_flight || !pending.is_expired(now));
-        let pending = map.get_mut(token).ok_or(ClaimError::Unknown)?;
+        map.retain(|key, entry| {
+            key == token || entry.pending.in_flight || !entry.pending.is_expired(now)
+        });
+        let pending = &mut map.get_mut(token).ok_or(ClaimError::Unknown)?.pending;
         if pending.is_expired(now) {
             map.remove(token);
             return Err(ClaimError::Expired);
@@ -194,10 +279,9 @@ impl UploadStore {
 
     /// Consume a token after a successful commit (remove it permanently).
     pub fn consume(&self, token: &str) {
-        self.owners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(token);
+        self.consume_key(&grant_key(token));
+    }
+    fn consume_key(&self, token: &str) {
         let mut map = self
             .inner
             .lock()
@@ -208,12 +292,15 @@ impl UploadStore {
     /// Release an in-flight claim without consuming the token, so a transient
     /// failure can be retried until the TTL expires.
     pub fn release(&self, token: &str) {
+        self.release_key(&grant_key(token));
+    }
+    fn release_key(&self, token: &str) {
         let mut map = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pending) = map.get_mut(token) {
-            pending.in_flight = false;
+        if let Some(entry) = map.get_mut(token) {
+            entry.pending.in_flight = false;
         }
     }
 
@@ -224,6 +311,12 @@ impl UploadStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
+}
+
+fn grant_key(secret: &str) -> String {
+    // Separate key namespace from classic URL capabilities. The digest is
+    // internal-only and never accepted as a credential.
+    format!("grant:{:x}", Sha256::digest(secret.as_bytes()))
 }
 
 /// Generate a 256-bit random token rendered as lowercase hex.
@@ -392,7 +485,13 @@ mod tests {
             // Insert directly to bypass purge-at-mint dropping it.
             let mut map = store.inner.lock().unwrap();
             let token = random_token();
-            map.insert(token.clone(), p);
+            map.insert(
+                grant_key(&token),
+                UploadEntry {
+                    pending: p,
+                    binding: None,
+                },
+            );
             token
         };
         assert_eq!(store.claim(&token), Err(ClaimError::Expired));

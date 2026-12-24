@@ -1,7 +1,7 @@
 # Remote OAuth authentication
 
 Legacy `Authorization: Bearer <DEEP_OBSIDIAN_AUTH_TOKEN>` remains accepted on
-`/mcp` and `/upload/{token}`. OAuth is additive and opt-in: existing configs and
+`/mcp`. The upload endpoint uses its own short-lived credentials. OAuth is additive and opt-in: existing configs and
 environment overrides keep their current behavior, including the bare `Bearer`
 challenge when OAuth is absent. Health and readiness remain unauthenticated.
 
@@ -71,7 +71,7 @@ refresh lifetimes when editing an existing setup.
    `grant_type=authorization_code`, `client_id`, the same `redirect_uri`, `code`,
    `code_verifier`, and `resource`. The client never sends the owner's secret here.
    PKCE requires an RFC 7636 verifier and its SHA-256 base64url challenge.
-6. Use the returned `access_token` as a bearer on `/mcp` or `/upload/{token}`.
+6. Use the returned `access_token` as a bearer on `/mcp`; request a dedicated upload grant before sending bytes to `PUT /upload`.
    The response also includes a `refresh_token` and `refresh_token_expires_in`
    when enabled for this client. Tokens carry only the `obsidian` scope and are bound to this server's configured
    resource. The response includes `expires_in`, `scope`, and `resource`.
@@ -183,10 +183,16 @@ discovery endpoints, `/register`, `/authorize` and `/token` through the same HTT
 proxy as `/mcp`, and preserve browser `Origin` and cookies. Existing protected-route
 Origin validation still applies to both token types. Browser MCP clients require
 an appropriate `auth.allowedOrigins` entry; server-to-server clients usually omit
-`Origin`. Upload links still need their one-use upload ticket in addition to a
-valid bearer. Legacy bearer access remains non-expiring until the owner rotates
-the shared secret. Rotation requires restarting the service, which also
-invalidates all issued OAuth tokens.
+`Origin`. In either classic or multiuser HTTP, the mint tool returns a
+short-lived upload-only bearer in `uploadHeaders.Authorization`, not the original
+MCP credential. The fixed `PUT /upload` URL never contains the secret or destination.
+The grant is consumed on success and invalidated by account removal, credential
+rotation, loss of write permission, or revocation or expiry of the issuing OAuth
+access token/control session. The source authorization is revalidated before the
+upload and before committing staged bytes; its bearer is never returned or
+retained in the grant. Legacy bearer access remains non-expiring until the owner
+rotates the shared secret. Rotation requires restarting the service, which also
+invalidates all issued OAuth tokens and upload grants.
 
 Docker's `DO_AUTH_MODE=legacy+oauth`, `DO_OAUTH_ISSUER_URL`, and optional
 `DO_OAUTH_ACCESS_TOKEN_TTL_SECONDS` and `DO_OAUTH_REFRESH_TOKEN_TTL_SECONDS` generate this config on first boot for any
