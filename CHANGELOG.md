@@ -2,7 +2,7 @@
 
 All notable changes to deep-obsidian-mcp are documented here.
 
-## Unreleased
+## v0.2.0-alpha.16 — 2026-12-26
 
 ### Added
 
@@ -24,12 +24,19 @@ All notable changes to deep-obsidian-mcp are documented here.
 
 ### Fixed
 
-- Binary uploads in both classic and multiuser HTTP use the same fixed
+- Binary uploads in both classic and multiuser HTTP now use the same fixed
   `PUT /upload` endpoint and destination-bound upload-only bearer. The original
   MCP credential is never exposed. The issuing authorization and current write
   permissions are rechecked at upload and commit. Configure `http.publicOrigin`
   for proxies, or reuse the configured OAuth issuer origin. Clients must use
-  the returned upload header and URL instead of the former token-in-URL format.
+  the returned upload header and URL instead of the former token-in-URL format (#92).
+
+### Upgrade notes
+
+- Configure experimental mounts by hand. `setup-service` refuses to rewrite an
+  existing mount table. Algolia sends note bodies to a hosted service and
+  writable mounts allow concurrent edits. See the
+  [migration and rollback guide](https://github.com/P4UL-M/deep-obsidian-mcp/blob/v0.2.0-alpha.16/docs/migration-and-rollback.md).
 
 ## v0.2.0-alpha.15 — 2026-12-23
 
