@@ -3,8 +3,8 @@
 class DeepObsidianMcp < Formula
   desc "Filesystem-first MCP server for deep Obsidian vault access"
   homepage "https://github.com/P4UL-M/deep-obsidian-mcp"
-  url "https://github.com/P4UL-M/deep-obsidian-mcp/archive/refs/tags/v0.2.0-alpha.15.tar.gz"
-  sha256 "704d23a0dd7f388bdab775eac67c75910f9111e68366ccf21874d57a5a1e7fe8"
+  url "https://github.com/P4UL-M/deep-obsidian-mcp/archive/refs/tags/v0.2.0-alpha.16.tar.gz"
+  sha256 "53ad386a608c0d2726d5040e2e4b46b49598cd340faaf19724e3dd2b49c3b92f"
   license "MIT"
 
   depends_on "rust" => :build
@@ -21,9 +21,9 @@ class DeepObsidianMcp < Formula
   #
   # `using: :nounzip` because the asset is a plain .mjs file, not an archive.
   resource "livesync-sidecar" do
-    url "https://github.com/P4UL-M/deep-obsidian-mcp/releases/download/v0.2.0-alpha.15/livesync-sidecar-0.2.0-alpha.15.mjs",
+    url "https://github.com/P4UL-M/deep-obsidian-mcp/releases/download/v0.2.0-alpha.16/livesync-sidecar-0.2.0-alpha.16.mjs",
         using: :nounzip
-    sha256 "ba65c0ccde554f228a4dfdd0a57f14e63daddaa11c6c1ce779b97e1c87f50fe0"
+    sha256 "34a3f5cce340c5a7f39c53673b8e637debf8727fec6b71ae2027de028e38ff26"
   end
 
   def install
