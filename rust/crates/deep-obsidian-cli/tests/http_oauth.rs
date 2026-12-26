@@ -551,7 +551,40 @@ async fn multiuser_cli_activation_oauth_rotation_revocation_and_classic_transiti
         .await
         .unwrap();
     assert!(response.get("error").is_some());
+    std::fs::write(server.directory.join("vault/second.md"), "hello again").unwrap();
+    let first: Value = server
+        .mcp(
+            Some(access),
+            "tools/call",
+            json!({"name":"find_files","arguments":{"query":".md","limit":1}}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let cursor = first["result"]["structuredContent"]["nextCursor"]
+        .as_str()
+        .expect("next page");
+    let continuation = json!({"name":"find_files","arguments":{"query":".md","cursor":cursor}});
+    let second: Value = server
+        .mcp(Some(access), "tools/call", continuation.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        second["result"]["structuredContent"]["matches"][0]["path"],
+        "second.md"
+    );
     cli_json(&server, &["users", "revoke", "reader", "--mount", "vault"]).await;
+    let revoked_page: Value = server
+        .mcp(Some(access), "tools/call", continuation)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(revoked_page["error"].is_object());
+    assert!(!revoked_page.to_string().contains("second.md"));
     let response: Value = server
         .mcp(
             Some(access),
@@ -723,4 +756,63 @@ async fn multiuser_cli_activation_oauth_rotation_revocation_and_classic_transiti
             .unwrap()
             .contains("hello")
     );
+}
+
+#[tokio::test]
+async fn live_http_catalog_and_paged_scans_use_the_shipping_binary() {
+    let server = Server::start(false).await;
+    let catalog: Value = server
+        .mcp(Some(SECRET), "tools/list", json!({}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(
+            properties["cursor"].is_object(),
+            matches!(name, "find_files" | "grep_search"),
+            "{name}"
+        );
+        assert_eq!(
+            properties["onNoteChanged"].is_object(),
+            name == "grep_search"
+        );
+    }
+    let vault = server.directory.join("vault");
+    for i in 0..310 {
+        std::fs::write(vault.join(format!("{i:03}.md")), "needle\n").unwrap();
+    }
+    std::fs::write(vault.join("000.md"), "needle\n".repeat(501)).unwrap();
+    for (name, query, expected) in [("find_files", ".md", 310), ("grep_search", "needle", 810)] {
+        if name == "grep_search" && !tools.iter().any(|t| t["name"] == name) {
+            continue;
+        }
+        let mut args = json!({"query":query,"limit":1000});
+        let mut count = 0;
+        for _ in 0..6 {
+            let frame: Value = server
+                .mcp(
+                    Some(SECRET),
+                    "tools/call",
+                    json!({"name":name,"arguments":args}),
+                )
+                .await
+                .json()
+                .await
+                .unwrap();
+            let page = &frame["result"]["structuredContent"];
+            assert_eq!(page["exhaustive"], true, "{frame}");
+            assert_eq!(page["limitRequested"], 1000);
+            count += page["count"].as_u64().unwrap();
+            if page["truncated"] == false {
+                assert!(page.get("nextCursor").is_none());
+                break;
+            }
+            args["cursor"] = page["nextCursor"].clone();
+        }
+        assert_eq!(count, expected);
+    }
 }

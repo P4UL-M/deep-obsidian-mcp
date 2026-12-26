@@ -400,7 +400,7 @@ impl CouchDbVaultBackend {
         if let Some(cached) = self.cached_manifest() {
             return Ok(cached);
         }
-        self.collect_manifest_entries().await
+        self.collect_manifest_entries(false).await
     }
 
     /// The whole manifest, reused ONLY on positive evidence that nothing has changed.
@@ -443,18 +443,32 @@ impl CouchDbVaultBackend {
                 return Ok(cached);
             }
         }
-        self.collect_manifest_entries().await
+        self.collect_manifest_entries(false).await
     }
 
     /// Collect the manifest from the sidecar, ignoring any cached one, and cache the
     /// result against the epoch the walk started at.
-    async fn collect_manifest_entries(&self) -> Result<Arc<Vec<ManifestEntry>>, BackendError> {
+    async fn collect_manifest_entries(
+        &self,
+        scanning: bool,
+    ) -> Result<Arc<Vec<ManifestEntry>>, BackendError> {
         // BEFORE the walk, both of them. A change landing while it runs must invalidate
         // the result, and stamping afterwards would instead certify it. See
         // `SidecarSupervisor::change_epoch` and `CachedManifest::feed_live_when_collected`.
         let feed_live_when_collected = self.supervisor.change_feed_live();
         let epoch = self.supervisor.change_epoch();
-        let entries = Arc::new(map_sidecar(self.supervisor.collect_manifest().await)?);
+        let mut entries = Vec::new();
+        map_sidecar(
+            self.supervisor
+                .visit_manifest(scanning, |entry| {
+                    entries.push(entry);
+                    Ok(())
+                })
+                .await,
+        )?;
+        // CouchDB document IDs (especially encrypted ones) do not order logical paths.
+        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let entries = Arc::new(entries);
         if let Ok(mut slot) = self.manifest.lock() {
             *slot = Some(CachedManifest {
                 entries: entries.clone(),
@@ -1345,6 +1359,51 @@ impl CouchDbVaultBackend {
 
 #[async_trait::async_trait]
 impl VaultBackend for CouchDbVaultBackend {
+    async fn seek(&self, range: crate::scan::Range<'_>) -> Result<crate::scan::Keys, BackendError> {
+        let visible = |e: &ManifestEntry| {
+            is_listable(e)
+                && !path_is_filtered(&e.path)
+                && if range.grep.is_some() {
+                    matches!(e.kind, EntryKind::Markdown)
+                } else {
+                    is_markdown_path(&e.path)
+                }
+        };
+        if !self.supervisor.change_feed_live() {
+            // No evidence that a shared index would remain valid. Never
+            // build a complete throwaway path list for this page.
+            let mut window = crate::scan::Window::default();
+            map_sidecar(
+                self.supervisor
+                    .visit_manifest(true, |entry| {
+                        window
+                            .offer(range, &entry.path, visible(&entry))
+                            .map_err(|e| SidecarError::Protocol(e.to_string()))
+                    })
+                    .await,
+            )?;
+            return Ok(window.finish());
+        }
+        let catalog = match self.cached_manifest_at_current_epoch() {
+            Some(entries) => entries,
+            None => self.collect_manifest_entries(true).await?,
+        };
+        range.sorted(&catalog, |e| &e.path, visible)
+    }
+
+    async fn scan_text(&self, path: &str) -> Result<Option<String>, BackendError> {
+        let entry = map_sidecar(self.supervisor.read_for_scan(path).await)?;
+        if entry.deleted {
+            return Err(BackendError::io(std::io::ErrorKind::NotFound.into()));
+        }
+        note_conflict(path, entry.conflicted);
+        match entry.payload {
+            ReadPayload::Text(text) if text.len() <= crate::scan::MAX_TEXT => Ok(Some(text)),
+            ReadPayload::Text(_) => Err(BackendError::ScanTextTooLarge),
+            ReadPayload::Bytes(_) => Ok(None),
+        }
+    }
+
     fn storage_id(&self) -> String {
         format!("couchdb:{}", self.supervisor.storage_identity())
     }
@@ -1683,6 +1742,21 @@ fn map_sidecar<T>(result: Result<T, SidecarError>) -> Result<T, BackendError> {
 /// [`map_sidecar`] for one error, where the caller has already unwrapped the result.
 fn map_sidecar_error(error: SidecarError) -> BackendError {
     match &error {
+        SidecarError::Rpc {
+            kind: SidecarErrorKind::InvalidParams,
+            detail,
+            ..
+        } if detail == "scan_capacity: entry exceeds maxBytes" => BackendError::ScanTextTooLarge,
+        SidecarError::Rpc {
+            kind: SidecarErrorKind::InvalidParams,
+            detail,
+            ..
+        }
+        | SidecarError::Protocol(detail)
+            if detail.starts_with("scan_capacity:") =>
+        {
+            BackendError::ScanCapacity
+        }
         SidecarError::Rpc {
             kind: SidecarErrorKind::NotFound,
             detail,

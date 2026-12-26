@@ -62,6 +62,7 @@ For recurring maintenance, perform at most one small task per run.
 
 ## Efficiency Rules
 
+- For an inventory or link audit, page through `find_files` and `grep_search`. Repeat the filters with each `nextCursor` as `cursor` while `truncated` is true, including after an empty page. Check `exhaustive` and `missingBackends` before claiming complete coverage. If a note changes, discard its old lines and retry the same cursor with `onNoteChanged: "restart"`. Live renames may repeat a path's content.
 - Prefer `note_outline`, `hybrid_search`, `grep_search`, and `graph_traverse` (use `direction:"incoming"` for backlinks) before `read_file` on large notes.
 - Prefer `read_file` with `startLine`/`endLine` over a full read when only one section is needed.
 - Do not scan the whole vault manually.

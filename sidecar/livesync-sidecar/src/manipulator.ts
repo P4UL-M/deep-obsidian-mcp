@@ -802,7 +802,8 @@ export class LiveSyncVault {
      */
     async manifest(
         cursorRaw: string | null | undefined,
-        limit: number
+        limit: number,
+        maxPathBytes?: number
     ): Promise<{ entries: ManifestEntry[]; nextCursor?: string; exhausted: boolean }> {
         this.requireServeable();
         const db = this.db();
@@ -816,6 +817,10 @@ export class LiveSyncVault {
             const startkey = cursor.k ?? rangeStart;
             const wanted = limit - entries.length;
             if (wanted <= 0) break;
+            // startkey is inclusive. After deletion of the previous row,
+            // blindly skipping one would lose its successor.
+            const previousId = cursor.k;
+            const requested = wanted + (previousId === null ? 0 : 1);
 
             let response: AllDocsResponse;
             try {
@@ -825,8 +830,7 @@ export class LiveSyncVault {
                     inclusive_end: false,
                     include_docs: true,
                     conflicts: true,
-                    limit: wanted,
-                    ...(cursor.k !== null ? { skip: 1 } : {}),
+                    limit: requested,
                 });
             } catch (error) {
                 throw remoteError(error);
@@ -838,12 +842,17 @@ export class LiveSyncVault {
             }
 
             for (const row of response.rows) {
+                if (row.id === previousId) continue;
+                if (entries.length >= limit) break;
                 cursor = { r: cursor.r, k: row.id };
                 const doc = row.doc;
                 if (!doc || typeof doc.type !== "string") continue;
                 if (doc.type !== "plain" && doc.type !== "newnote" && doc.type !== "notes") continue;
                 const path = this.pathOf(doc);
                 if (!isVisiblePath(path)) continue;
+                if (maxPathBytes !== undefined && Buffer.byteLength(path) > maxPathBytes) {
+                    throw new SidecarError("invalid-params", "scan_capacity: path exceeds maxPathBytes");
+                }
                 entries.push({
                     path,
                     size: doc.size ?? 0,
@@ -855,7 +864,7 @@ export class LiveSyncVault {
                 });
             }
 
-            if (response.rows.length < wanted) {
+            if (response.rows.length < requested) {
                 // Short page: this range is drained.
                 cursor = { r: cursor.r + 1, k: null };
             }
@@ -902,10 +911,16 @@ export class LiveSyncVault {
      * The re-encoded output is canonical base64 of the whole content, so it is
      * not necessarily a concatenation of the stored fragments.
      */
-    async read(path: string): Promise<ReadResult> {
+    async read(path: string, maxBytes?: number): Promise<ReadResult> {
         const manipulator = this.requireServeable();
         const meta = await this.metaOf(path);
 
+        const checkSize = (size: number) => {
+            if (maxBytes !== undefined && size > maxBytes) {
+                throw new SidecarError("invalid-params", "scan_capacity: entry exceeds maxBytes");
+            }
+        };
+        checkSize(meta.size ?? 0);
         const common = {
             path,
             size: meta.size ?? 0,
@@ -925,6 +940,7 @@ export class LiveSyncVault {
         if ((meta.children?.length ?? 0) === 0) {
             const inline = await this.inlineDataOf(meta);
             if (inline !== undefined) {
+                checkSize(Buffer.byteLength(inline));
                 return { ...common, kind: "text", text: inline };
             }
             return { ...common, kind: "text", text: "" };
@@ -946,6 +962,13 @@ export class LiveSyncVault {
         }
 
         const fragments = Array.isArray(loaded.data) ? loaded.data : [String(loaded.data ?? "")];
+        if (maxBytes !== undefined) {
+            let bytes = 0;
+            for (const fragment of fragments) {
+                bytes += Buffer.byteLength(fragment);
+                checkSize(bytes);
+            }
+        }
         if (meta.type === "newnote") {
             return { ...common, kind: "binary", base64: decodeChunkedBinary(fragments).toString("base64") };
         }

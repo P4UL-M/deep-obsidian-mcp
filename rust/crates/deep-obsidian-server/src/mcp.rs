@@ -18,6 +18,7 @@ use crate::{prompts, resources, tools};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) cursors: Arc<crate::cursors::Cursors>,
     pub live: Arc<crate::reload::LiveMounts>,
     pub control: Option<deep_obsidian_control::ControlStore>,
     pub access: Option<crate::multiuser::Access>,
@@ -138,6 +139,7 @@ impl AppState {
             .any(|mount| mount.backend.descriptor().supports(Capability::GrepSearch));
         Self {
             live: Arc::default(),
+            cursors: Arc::default(),
             control: None,
             access: None,
             config: Arc::new(config),
@@ -293,8 +295,8 @@ pub async fn handle_request(
                     tools: {
                         let mut definitions=tools::list_tools(state.rg_available,state.router.is_multi_mount(),tools::CapabilitySet::of(&state.router));
                         if state.access.is_some() { for definition in &mut definitions {
-                            if matches!(definition.name.as_str(),"upsert_note"|"upsert_session_note"|"edit_note"|"rename_note"|"delete_note"|"request_vault_upload") {
-                                definition.input_schema["properties"]["mountId"]=json!({"type":"string","description":"Optional permitted mount ID, or default, to interpret path/folder/from/to relative to that vault. Omit for logical vault paths."});
+                            if matches!(definition.name.as_str(),"upsert_note"|"edit_note"|"rename_note"|"delete_note"|"request_vault_upload") {
+                                definition.input_schema["properties"]["mountId"]=json!({"type":"string","description":"Optional permitted mount ID, or default, to interpret path/from/to relative to that vault. Omit for logical vault paths."});
                             }
                         } }
                         if state.access.is_some() { definitions.push(crate::multiuser::membership_definition()); }

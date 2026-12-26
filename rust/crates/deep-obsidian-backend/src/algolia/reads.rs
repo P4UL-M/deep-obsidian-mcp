@@ -383,6 +383,61 @@ pub async fn walk_markdown(backend: &AlgoliaVaultBackend) -> Result<Vec<String>,
     .map(|files| files.as_ref().clone())
 }
 
+/// Populate the same generation-validated path index used by resources/list.
+/// The provider cannot seek by path. Bound the cold metadata walk explicitly.
+pub(super) async fn scan_catalog(
+    backend: &AlgoliaVaultBackend,
+    range: crate::scan::Range<'_>,
+) -> Result<crate::scan::Keys, BackendError> {
+    let token = generation::current_token(backend).await;
+    if let Some(paths) = token
+        .as_ref()
+        .and_then(|token| backend.listings().get(generation::WALK_MARKDOWN, token))
+    {
+        return range.sorted(&paths, String::as_str, |_| true);
+    }
+    let mut files = Vec::new();
+    let mut window = crate::scan::Window::default();
+    let mut cursor = None;
+    for _ in 0..512 {
+        let page = empty_if_missing_index(
+            backend
+                .client()
+                .browse_paths(backend.index(), LIVE_NOTES, cursor.as_deref())
+                .await,
+            deep_obsidian_algolia::BrowseResponse {
+                hits: Vec::new(),
+                cursor: None,
+            },
+        )?;
+        for hit in page.hits {
+            let path = hit["path"]
+                .as_str()
+                .ok_or_else(|| BackendError::Message("invalid Algolia path metadata".into()))?;
+            let visible = is_markdown_path(path) && !path_is_filtered(path);
+            window.offer(range, path, visible)?;
+            // Only populate the shared catalog under a verifiable generation.
+            if visible && token.is_some() {
+                files.push(path.to_owned());
+            }
+        }
+        cursor = page.cursor;
+        if cursor.is_none() {
+            if let Some(token) = token {
+                files.sort_unstable();
+                files.dedup();
+                backend.listings().put(
+                    generation::WALK_MARKDOWN,
+                    &token,
+                    std::sync::Arc::new(files),
+                );
+            }
+            return Ok(window.finish());
+        }
+    }
+    Err(crate::scan::capacity())
+}
+
 async fn collect_markdown(backend: &AlgoliaVaultBackend) -> Result<Vec<String>, BackendError> {
     let records = empty_if_missing_index(
         backend
@@ -520,7 +575,7 @@ fn segment_is_filtered(segment: &str, include_hidden: bool, include_ignored: boo
 
 /// True when ANY segment of `path` is hidden or an ignored directory. Mirrors core's
 /// whole-subtree exclusion rather than filtering the leaf only.
-fn path_is_filtered(path: &str) -> bool {
+pub(super) fn path_is_filtered(path: &str) -> bool {
     path.split('/')
         .any(|segment| segment_is_filtered(segment, false, false))
 }

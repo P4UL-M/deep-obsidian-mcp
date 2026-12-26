@@ -1,9 +1,10 @@
-mod embedding_requests;
 pub mod auth;
 pub mod bootstrap;
 pub mod control;
 pub mod couchdb_source;
+mod cursors;
 pub mod edits;
+mod embedding_requests;
 pub mod federation;
 pub mod health;
 pub mod links;

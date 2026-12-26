@@ -1029,6 +1029,17 @@ impl Connection {
             .map_err(|_| SidecarError::Transport("sidecar request table poisoned".to_string()))?
             .insert(id, sender);
 
+        // Dropping the outer scan future also cancels this waiter. The
+        // response reader can independently finish and remove it first.
+        struct Waiter<'a>(&'a PendingMap, u64);
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut table) = self.0.lock() {
+                    table.remove(&self.1);
+                }
+            }
+        }
+        let _waiter = Waiter(&self.pending, id);
         let frame = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1050,10 +1061,6 @@ impl Connection {
                 stdin.flush().await
             };
             if let Err(error) = write.await {
-                self.pending
-                    .lock()
-                    .ok()
-                    .map(|mut pending| pending.remove(&id));
                 return Err(SidecarError::Transport(format!(
                     "could not write {method} to the sidecar: {error}"
                 )));
@@ -1065,16 +1072,10 @@ impl Connection {
             Ok(Err(_)) => Err(SidecarError::Transport(
                 "the sidecar dropped the request without answering".to_string(),
             )),
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .ok()
-                    .map(|mut pending| pending.remove(&id));
-                Err(SidecarError::Transport(format!(
-                    "{method} timed out after {}s",
-                    timeout.as_secs()
-                )))
-            }
+            Err(_) => Err(SidecarError::Transport(format!(
+                "{method} timed out after {}s",
+                timeout.as_secs()
+            ))),
         }
     }
 
@@ -2246,6 +2247,20 @@ impl SidecarSupervisor {
     /// truncate the vault.
     pub async fn collect_manifest(&self) -> Result<Vec<ManifestEntry>, SidecarError> {
         let mut entries = Vec::new();
+        self.visit_manifest(false, |entry| {
+            entries.push(entry);
+            Ok(())
+        })
+        .await?;
+        Ok(entries)
+    }
+
+    pub(crate) async fn visit_manifest(
+        &self,
+        scanning: bool,
+        mut visit: impl FnMut(ManifestEntry) -> Result<(), SidecarError>,
+    ) -> Result<(), SidecarError> {
+        let mut bytes = 0usize;
         let mut cursor: Option<String> = None;
         // Bounded so a sidecar that never reports `exhausted` fails loudly instead
         // of looping forever. 2000 pages x the 2000-entry page cap is far beyond any
@@ -2255,10 +2270,29 @@ impl SidecarSupervisor {
                 Some(cursor) => json!({ "metaOnly": true, "cursor": cursor }),
                 None => json!({ "metaOnly": true }),
             };
+            let mut params = params;
+            if scanning {
+                params["limit"] = json!(256);
+                params["maxPathBytes"] = json!(crate::scan::MAX_PATH);
+            }
             let page: ManifestPage = self.call_typed("manifest", params).await?;
-            entries.extend(page.entries);
+            if scanning {
+                bytes += page
+                    .entries
+                    .iter()
+                    .map(|e| e.path.len() + std::mem::size_of::<ManifestEntry>())
+                    .sum::<usize>();
+                if bytes > 16 * 1024 * 1024 {
+                    return Err(SidecarError::Protocol(
+                        "scan_capacity: manifest too large".into(),
+                    ));
+                }
+            }
+            for entry in page.entries {
+                visit(entry)?;
+            }
             if page.exhausted {
-                return Ok(entries);
+                return Ok(());
             }
             cursor = page.next_cursor;
             if cursor.is_none() {
@@ -2274,7 +2308,16 @@ impl SidecarSupervisor {
 
     /// One entry's content.
     pub async fn read(&self, path: &str) -> Result<ReadResult, SidecarError> {
-        let result = self.call("read", json!({ "path": path })).await?;
+        self.read_with_params(json!({ "path": path })).await
+    }
+
+    pub(crate) async fn read_for_scan(&self, path: &str) -> Result<ReadResult, SidecarError> {
+        self.read_with_params(json!({ "path": path, "maxBytes": crate::scan::MAX_TEXT }))
+            .await
+    }
+
+    async fn read_with_params(&self, params: Value) -> Result<ReadResult, SidecarError> {
+        let result = self.call("read", params).await?;
         let size = result.get("size").and_then(Value::as_u64).unwrap_or(0);
         let deleted = result
             .get("deleted")

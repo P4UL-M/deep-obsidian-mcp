@@ -1,7 +1,7 @@
 //! The `VaultBackend` boundary: everything the MCP server needs from a vault,
 //! expressed without naming a provider.
 //!
-//! The server talks to a vault through exactly three entry points — [`VaultBackend::descriptor`],
+//! The server talks to a vault through [`VaultBackend::seek`], [`VaultBackend::scan_text`], [`VaultBackend::descriptor`],
 //! [`VaultBackend::execute`], and [`VaultBackend::changes`]. Provider specifics
 //! (absolute paths, revisions, native cursors, HTTP clients, caches) stay private
 //! to the implementation; nothing in the request/response vocabulary below is
@@ -35,6 +35,7 @@ pub mod couchdb;
 pub mod filesystem;
 pub mod grep;
 pub mod router;
+pub mod scan;
 pub mod sidecar;
 pub mod virtual_grep;
 pub mod watch;
@@ -253,6 +254,12 @@ pub enum BackendError {
     /// its JSON event stream). These strings were never structured to begin with.
     #[error("{0}")]
     Message(String),
+    /// A scan exceeded a bound on provider work or metadata.
+    #[error("scan_capacity: live enumeration exceeded a resource limit")]
+    ScanCapacity,
+    /// A previously readable note cannot keep its old intra-note position.
+    #[error("scan_capacity: note exceeds the text read budget")]
+    ScanTextTooLarge,
     /// A write exceeded the caller's declared byte budget.
     #[error("upload exceeds maximum allowed size")]
     PayloadTooLarge,
@@ -293,6 +300,10 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    pub fn is_scan_capacity(&self) -> bool {
+        matches!(self, Self::ScanCapacity | Self::ScanTextTooLarge)
+    }
+
     /// Wrap a raw IO error, preserving its bare rendering.
     pub fn io(source: std::io::Error) -> Self {
         BackendError::Io { source }
@@ -1129,6 +1140,27 @@ pub trait VaultBackend: Send + Sync {
     /// for `Content` receives `Content`. Unwrap with the `BackendResponse::into_*`
     /// helpers, and treat a family mismatch as a bug rather than a runtime condition.
     async fn execute(&self, request: BackendRequest) -> Result<BackendResponse, BackendError>;
+
+    /// A candidate-only backend limits coverage even on a page ending
+    /// before this mount. The actual count is known when its range is fetched.
+    fn candidate_limited_grep(&self) -> bool {
+        false
+    }
+
+    /// Read a bounded range of the live path namespace. No fallback to WalkMarkdown:
+    /// a provider without a seek implementation must fail explicitly.
+    async fn seek(&self, _range: scan::Range<'_>) -> Result<scan::Keys, BackendError> {
+        Err(BackendError::Unsupported(
+            "live enumeration unavailable on this mount".into(),
+        ))
+    }
+
+    /// One bounded, coherent text view for line search. None denotes binary data.
+    async fn scan_text(&self, _path: &str) -> Result<Option<String>, BackendError> {
+        Err(BackendError::Unsupported(
+            "live line search unavailable on this mount".into(),
+        ))
+    }
 
     /// Stable identity of the storage this backend serves, for server-side
     /// per-note mutation locking. Two backends serving the SAME storage must

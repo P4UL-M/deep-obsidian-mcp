@@ -163,6 +163,15 @@ struct FacetSearchResponse {
     facet_hits: Vec<FacetHit>,
 }
 
+tokio::task_local! {
+    static RESPONSE_LIMIT: usize;
+}
+
+/// Apply a streaming response cap only to calls in the supplied operation.
+pub async fn with_response_limit<T>(limit: usize, op: impl std::future::Future<Output = T>) -> T {
+    RESPONSE_LIMIT.scope(limit, op).await
+}
+
 impl AlgoliaClient {
     pub fn new(app_id: &str, api_key: &str, base_url: Option<&str>) -> Self {
         let base_url = base_url
@@ -180,7 +189,12 @@ impl AlgoliaClient {
         &self.app_id
     }
 
-    async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         let mut request = self
             .http
@@ -190,11 +204,25 @@ impl AlgoliaClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         let status = response.status();
-        let payload: Value = response.json().await.map_err(|error| {
-            AlgoliaError::InvalidResponse(format!("non-JSON response from {url}: {error}"))
-        })?;
+        let payload: Value = if let Ok(limit) = RESPONSE_LIMIT.try_with(|n| *n) {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if bytes.len() + chunk.len() > limit {
+                    return Err(AlgoliaError::InvalidResponse(
+                        "scan_capacity: response too large".into(),
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|e| AlgoliaError::InvalidResponse(e.to_string()))?
+        } else {
+            response.json().await.map_err(|error| {
+                AlgoliaError::InvalidResponse(format!("non-JSON response from {url}: {error}"))
+            })?
+        };
         if !status.is_success() {
             let message = payload
                 .get("message")
@@ -410,6 +438,27 @@ impl AlgoliaClient {
             .iter()
             .map(|value| if value.is_null() { None } else { Some(value.clone()) })
             .collect())
+    }
+
+    /// A page of path metadata, without retaining record bodies across requests.
+    pub async fn browse_paths(
+        &self,
+        index: &str,
+        filters: &str,
+        cursor: Option<&str>,
+    ) -> Result<BrowseResponse> {
+        let mut body = json!({"params": format!("hitsPerPage=500&attributesToRetrieve=%5B%22path%22%5D&filters={}", urlencoding::encode(filters))});
+        if let Some(cursor) = cursor {
+            body["cursor"] = json!(cursor);
+        }
+        let payload = self
+            .request(
+                reqwest::Method::POST,
+                &Self::index_path(index, "/browse"),
+                Some(body),
+            )
+            .await?;
+        serde_json::from_value(payload).map_err(|e| AlgoliaError::InvalidResponse(e.to_string()))
     }
 
     /// Browse every record matching `filters`, following cursors to exhaustion.

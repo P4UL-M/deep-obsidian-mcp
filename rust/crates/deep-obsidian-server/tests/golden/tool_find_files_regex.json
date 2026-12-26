@@ -4,12 +4,15 @@
   "result": {
     "content": [
       {
-        "text": "{\n  \"count\": 2,\n  \"matches\": [\n    {\n      \"matchedOn\": \"regex\",\n      \"path\": \"Folder/Child.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FChild.md\"\n    },\n    {\n      \"matchedOn\": \"regex\",\n      \"path\": \"Folder/Nested/Deep.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FNested%2FDeep.md\"\n    }\n  ],\n  \"mode\": \"regex\",\n  \"query\": \"^Folder/.*\\\\.md$\"\n}",
+        "text": "{\n  \"consistency\": \"live\",\n  \"count\": 2,\n  \"exhaustive\": true,\n  \"limit\": 20,\n  \"matches\": [\n    {\n      \"matchedOn\": \"regex\",\n      \"path\": \"Folder/Child.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FChild.md\"\n    },\n    {\n      \"matchedOn\": \"regex\",\n      \"path\": \"Folder/Nested/Deep.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FNested%2FDeep.md\"\n    }\n  ],\n  \"mode\": \"regex\",\n  \"query\": \"^Folder/.*\\\\.md$\",\n  \"truncated\": false\n}",
         "type": "text"
       }
     ],
     "structuredContent": {
+      "consistency": "live",
       "count": 2,
+      "exhaustive": true,
+      "limit": 20,
       "matches": [
         {
           "matchedOn": "regex",
@@ -23,7 +26,8 @@
         }
       ],
       "mode": "regex",
-      "query": "^Folder/.*\\.md$"
+      "query": "^Folder/.*\\.md$",
+      "truncated": false
     }
   }
 }

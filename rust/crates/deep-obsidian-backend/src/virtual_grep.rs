@@ -73,7 +73,7 @@
 //!   matches here and an arbitrary subset under rg; comparisons must sort, and the
 //!   parity test does.
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexBuilder};
 
 use crate::grep::split_note_lines;
@@ -162,18 +162,20 @@ impl GlobFilter {
             // A leading `/` is tolerated everywhere else a path is configured, and
             // gitignore treats it as "anchored at the root" — which is what a
             // separator-bearing pattern already is here.
-            let body = body.trim_start_matches('/');
             // Rule 1: no separator means match the basename anywhere.
             let anchored = if body.contains('/') {
-                body.to_string()
+                body.trim_start_matches('/').to_string()
             } else {
                 format!("**/{body}")
             };
-            let compiled = Glob::new(&anchored).map_err(|error| {
-                BackendError::Message(format!(
-                    "grep_search glob {pattern:?} could not be interpreted: {error}"
-                ))
-            })?;
+            let compiled = GlobBuilder::new(&anchored)
+                .literal_separator(true)
+                .build()
+                .map_err(|error| {
+                    BackendError::Message(format!(
+                        "grep_search glob {pattern:?} could not be interpreted: {error}"
+                    ))
+                })?;
             if negated {
                 exclude.add(compiled);
             } else {
@@ -212,6 +214,10 @@ impl GlobFilter {
 pub struct LineMatcher(Regex);
 
 impl LineMatcher {
+    pub fn occurrences<'a>(&'a self, line: &'a str) -> regex::Matches<'a, 'a> {
+        self.0.find_iter(line)
+    }
+
     /// `regex == false` is `--fixed-strings`; `case_sensitive == false` is
     /// `--ignore-case`. There is no third flag on the rg path.
     pub fn new(query: &str, regex: bool, case_sensitive: bool) -> Result<Self, BackendError> {
@@ -402,6 +408,9 @@ mod tests {
         let filter = GlobFilter::new(Some("Notes/**/*.md")).expect("glob");
         assert!(filter.is_match("Notes/Beta.md"));
         assert!(filter.is_match("Notes/Deep/Gamma.md"));
+        assert!(!GlobFilter::new(Some("Notes/*.md"))
+            .unwrap()
+            .is_match("Notes/Deep/Gamma.md"));
         assert!(!filter.is_match("Other/Beta.md"));
         // A leading slash is tolerated, as it is everywhere else in the config.
         assert!(GlobFilter::new(Some("/Notes/*.md"))

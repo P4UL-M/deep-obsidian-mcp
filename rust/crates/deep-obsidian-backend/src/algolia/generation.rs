@@ -170,14 +170,14 @@ impl ListingCache {
         }
     }
 
-    fn get(&self, kind: &'static str, token: &str) -> Option<Arc<Vec<String>>> {
+    pub(super) fn get(&self, kind: &'static str, token: &str) -> Option<Arc<Vec<String>>> {
         let state = self.state.lock().ok()?;
         (state.token.as_deref() == Some(token))
             .then(|| state.entries.get(kind).cloned())
             .flatten()
     }
 
-    fn put(&self, kind: &'static str, token: &str, values: Arc<Vec<String>>) {
+    pub(super) fn put(&self, kind: &'static str, token: &str, values: Arc<Vec<String>>) {
         if let Ok(mut state) = self.state.lock() {
             // Only if the token has not moved since the browse started. Storing against
             // a token the cache no longer holds would resurrect a listing that a write
@@ -243,7 +243,7 @@ pub(crate) async fn bump(backend: &AlgoliaVaultBackend) {
 /// corpus nothing has written yet), an index that does not exist, and a secured API key
 /// scoped so that `meta:generation` cannot be addressed at all all land here. In every
 /// one of those cases the caller browses, exactly as it did before this existed.
-async fn current_token(backend: &AlgoliaVaultBackend) -> Option<String> {
+pub(super) async fn current_token(backend: &AlgoliaVaultBackend) -> Option<String> {
     let fetched = backend
         .client()
         .get_objects(backend.index(), &[GENERATION_OBJECT_ID.to_string()])

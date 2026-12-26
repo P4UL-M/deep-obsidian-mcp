@@ -240,7 +240,7 @@ fn prefix_contains(prefix: &str, path: &str) -> bool {
 /// metacharacter or `.`/`..` in the first segment, an alternation, no directory
 /// component at all — yields `None`, and the caller refuses the request rather
 /// than guessing.
-fn literal_glob_prefix(glob: &str) -> Option<String> {
+pub fn literal_glob_prefix(glob: &str) -> Option<String> {
     let glob = glob.trim();
     if glob.is_empty() || glob.starts_with('!') {
         return None;
@@ -898,6 +898,40 @@ impl VaultRouter {
         Ok(folders)
     }
 
+    /// Resolve a literal grep prefix and translate the glob consistently for both scan paths.
+    pub fn grep_scope(&self, prefix: &str, glob: &str) -> Result<(&Mount, String), RouterError> {
+        let resolved = self.resolve(prefix)?;
+        // A glob WITH a literal prefix is a subtree filter, and a subtree that straddles two
+        // mounts cannot be federated by passing the same glob to each: the glob is written in
+        // the LOGICAL namespace, and rewriting it per mount is not generally sound (a mount at
+        // `Team/Alpha` would need `Team/**/*.md` turned into a pattern relative to its own
+        // root, which the pattern's structure does not always permit). Running it against the
+        // resolved mount alone would silently skip the nested one, so this stays a refusal —
+        // and the remedy names the two things that DO work.
+        if self.scope_contains_other_mount(&resolved.mount.id, prefix) {
+            return Err(RouterError::FederationUnsupported {
+                operation: "grep_search",
+                remediation:
+                    "the folder it names contains a second mount, and a subtree glob cannot be \
+                     rewritten for each of them. Either narrow the 'glob' until it is inside one \
+                     mount (for example \"Team/Alpha/**/*.md\"), or drop the folder from it \
+                     (\"**/*.md\") to search every mount",
+            });
+        }
+
+        let mount = resolved.mount;
+        let mount_relative_glob = if mount.mount_at.is_empty() {
+            glob.to_string()
+        } else {
+            glob.trim_start_matches('/')
+                .strip_prefix(&format!("{}/", mount.mount_at))
+                .unwrap_or(glob)
+                .to_string()
+        };
+
+        Ok((mount, mount_relative_glob))
+    }
+
     /// Line search: federated across every mount when nothing narrows it to one, routed to
     /// the single mount a literal glob prefix names when one does.
     async fn grep(
@@ -932,34 +966,7 @@ impl VaultRouter {
                 )
                 .await;
         };
-        let resolved = self.resolve(&prefix)?;
-        // A glob WITH a literal prefix is a subtree filter, and a subtree that straddles two
-        // mounts cannot be federated by passing the same glob to each: the glob is written in
-        // the LOGICAL namespace, and rewriting it per mount is not generally sound (a mount at
-        // `Team/Alpha` would need `Team/**/*.md` turned into a pattern relative to its own
-        // root, which the pattern's structure does not always permit). Running it against the
-        // resolved mount alone would silently skip the nested one, so this stays a refusal —
-        // and the remedy names the two things that DO work.
-        if self.scope_contains_other_mount(&resolved.mount.id, &prefix) {
-            return Err(RouterError::FederationUnsupported {
-                operation: "grep_search",
-                remediation:
-                    "the folder it names contains a second mount, and a subtree glob cannot be \
-                     rewritten for each of them. Either narrow the 'glob' until it is inside one \
-                     mount (for example \"Team/Alpha/**/*.md\"), or drop the folder from it \
-                     (\"**/*.md\") to search every mount",
-            });
-        }
-
-        let mount = resolved.mount;
-        let mount_relative_glob = if mount.mount_at.is_empty() {
-            glob.clone()
-        } else {
-            glob.trim_start_matches('/')
-                .strip_prefix(&format!("{}/", mount.mount_at))
-                .unwrap_or(&glob)
-                .to_string()
-        };
+        let (mount, mount_relative_glob) = self.grep_scope(&prefix, &glob)?;
 
         let outcome = mount
             .backend

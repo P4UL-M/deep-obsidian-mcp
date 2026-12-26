@@ -286,26 +286,59 @@ async fn http_same_note_reads_wait_for_filesystem_couchdb_and_algolia_writes() {
 }
 
 #[tokio::test]
-async fn concurrent_http_creates_and_session_writes_rederive_from_the_winner() {
+async fn concurrent_http_create_and_edit_read_the_winning_content() {
     tokio::time::timeout(Duration::from_secs(60), async {
         for kind in ["filesystem", "couchdb", "algolia"] {
             let fixture = Fixture::new(kind).await;
             let (entered, release) = fixture.gate.arm("New.md");
             let (server, second) = HttpServer::new(fixture.state.clone()).await;
-            let a = tokio::spawn(http_tool(server.url.clone(), 1, "upsert_note", json!({"path":"New.md","content":"# New\n\n## Manual Notes\n\nkeep this\n"})));
+            let a = tokio::spawn(http_tool(
+                server.url.clone(),
+                1,
+                "upsert_note",
+                json!({"path":"New.md","content":"# New\n\n## Review\n\nkeep this\n"}),
+            ));
             entered.await.unwrap();
-            let b = tokio::spawn(http_tool(server.url.clone(), 2, "upsert_session_note", json!({"path":"New.md","content":"# Session\n\nupdated\n","preserveManualNotes":true})));
+            let b = tokio::spawn(http_tool(
+                server.url.clone(),
+                2,
+                "edit_note",
+                json!({"path":"New.md","edits":[{"old":"# New","new":"# Session updated"}]}),
+            ));
             second.await.unwrap();
-            assert_eq!(fixture.gate.reads("New.md"), 1, "{kind}: the second creator must not read absence");
+            assert_eq!(
+                fixture.gate.reads("New.md"),
+                1,
+                "{kind}: the edit must wait for creation"
+            );
             release.send(()).unwrap();
-            let a = a.await.unwrap(); let b = b.await.unwrap(); success(&a); success(&b);
+            let a = a.await.unwrap();
+            let b = b.await.unwrap();
+            success(&a);
+            success(&b);
             assert_eq!(a["result"]["structuredContent"]["created"], true);
-            assert_eq!(b["result"]["structuredContent"]["created"], false);
-            let text = fixture.gate.inner.execute(BackendRequest::read_text("New.md")).await.unwrap().into_text().unwrap();
-            assert!(text.contains("updated") && text.contains("keep this"), "{kind}: {text}");
-            drop(server); fixture.close().await;
+            assert_eq!(
+                b["result"]["structuredContent"]["previousHash"],
+                a["result"]["structuredContent"]["newHash"]
+            );
+            let text = fixture
+                .gate
+                .inner
+                .execute(BackendRequest::read_text("New.md"))
+                .await
+                .unwrap()
+                .into_text()
+                .unwrap();
+            assert!(
+                text.contains("updated") && text.contains("keep this"),
+                "{kind}: {text}"
+            );
+            drop(server);
+            fixture.close().await;
         }
-    }).await.expect("concurrent create scenarios must terminate");
+    })
+    .await
+    .expect("concurrent create scenarios must terminate");
 }
 
 #[tokio::test]
