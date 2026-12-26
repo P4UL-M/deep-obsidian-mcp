@@ -76,6 +76,31 @@ struct Candidate {
     text: String,
 }
 
+/// Select note identities only. Hydrate each selected head once for matching,
+/// so overlapping chunks cannot duplicate lines or split the context window.
+pub(super) async fn scan_candidates(
+    backend: &AlgoliaVaultBackend,
+    grep: crate::scan::Grep<'_>,
+) -> Result<(Vec<String>, usize), BackendError> {
+    let anchor = if grep.regex {
+        extract_literal_anchor(grep.query)
+            .ok_or_else(|| BackendError::Unsupported(ALGOLIA_GREP_NO_ANCHOR_MESSAGE.into()))?
+    } else {
+        grep.query.to_owned()
+    };
+    if anchor.is_empty() {
+        return Err(BackendError::Message(
+            "grep_search requires a non-empty query".into(),
+        ));
+    }
+    let candidates = fetch_candidates(backend, &anchor).await?;
+    let count = candidates.len();
+    let mut paths: Vec<_> = candidates.into_iter().map(|c| c.path).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    Ok((paths, count))
+}
+
 /// Run a candidate-bounded grep. See the module docs for what "bounded" costs.
 ///
 /// Returns `(matches, candidate_count)`. The count is the honesty half of the answer and

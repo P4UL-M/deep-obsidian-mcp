@@ -4,12 +4,15 @@
   "result": {
     "content": [
       {
-        "text": "{\n  \"count\": 3,\n  \"matches\": [\n    {\n      \"matchedOn\": \"substring\",\n      \"path\": \"Folder/Child.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FChild.md\"\n    },\n    {\n      \"matchedOn\": \"substring\",\n      \"path\": \"Folder/Nested/Deep.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FNested%2FDeep.md\"\n    },\n    {\n      \"matchedOn\": \"substring\",\n      \"path\": \"Root.md\",\n      \"resourceUri\": \"obsidian://note?path=Root.md\"\n    }\n  ],\n  \"mode\": \"substring\",\n  \"query\": \"o\"\n}",
+        "text": "{\n  \"consistency\": \"live\",\n  \"count\": 3,\n  \"exhaustive\": true,\n  \"limit\": 20,\n  \"matches\": [\n    {\n      \"matchedOn\": \"substring\",\n      \"path\": \"Folder/Child.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FChild.md\"\n    },\n    {\n      \"matchedOn\": \"substring\",\n      \"path\": \"Folder/Nested/Deep.md\",\n      \"resourceUri\": \"obsidian://note?path=Folder%2FNested%2FDeep.md\"\n    },\n    {\n      \"matchedOn\": \"substring\",\n      \"path\": \"Root.md\",\n      \"resourceUri\": \"obsidian://note?path=Root.md\"\n    }\n  ],\n  \"mode\": \"substring\",\n  \"query\": \"o\",\n  \"truncated\": false\n}",
         "type": "text"
       }
     ],
     "structuredContent": {
+      "consistency": "live",
       "count": 3,
+      "exhaustive": true,
+      "limit": 20,
       "matches": [
         {
           "matchedOn": "substring",
@@ -28,7 +31,8 @@
         }
       ],
       "mode": "substring",
-      "query": "o"
+      "query": "o",
+      "truncated": false
     }
   }
 }

@@ -404,9 +404,8 @@ async fn an_unscoped_grep_federates_across_every_mount() {
     // "charter" appears only on the TEAM mount, and the search finds it without the caller
     // naming a mount.
     assert!(paths.contains(&"Team/Charter.md"), "{paths:?}");
-    // Every mount was read, so the answer keeps grep's frozen "exhaustive by omission"
-    // shape: no `exhaustive` key, no degradation.
-    assert!(payload.get("exhaustive").is_none(), "{payload}");
+    // Every mount was read without degradation.
+    assert_eq!(payload["exhaustive"], true, "{payload}");
     assert!(payload.get("missingBackends").is_none(), "{payload}");
 
     // Scoping to a single mount works, and reports logical paths.
@@ -418,12 +417,7 @@ async fn an_unscoped_grep_federates_across_every_mount() {
     .await;
     let matches = structured(&scoped)["matches"].as_array().expect("matches");
     assert!(!matches.is_empty());
-    // Membership, not `matches[0]`: BOTH team notes contain "charter" (Roster.md says
-    // "who signs the charter"), the search is case-insensitive by default, and
-    // ripgrep walks the tree in parallel — so which hit lands first is genuinely
-    // nondeterministic. This assertion was observed to flake on the ordering. What the
-    // test is actually about is that scoping reaches the team mount and reports
-    // LOGICAL paths, and both of those are checked here.
+    // Check membership for both case-insensitive matches.
     let paths: Vec<&str> = matches
         .iter()
         .map(|item| item["path"].as_str().expect("path"))
@@ -539,29 +533,28 @@ async fn find_files_enumerates_every_mount() {
         "{payload}"
     );
     // Nothing was cut, so no truncation claim.
-    assert!(payload.get("truncated").is_none(), "{payload}");
+    assert_eq!(payload["truncated"], false, "{payload}");
+    assert!(payload.get("nextCursor").is_none());
 
     // A mount-specific query reaches the mount that owns it.
     let response = tool_call(&state, "find_files", json!({"query": "Roster"})).await;
     let payload = structured(&response);
     assert_eq!(payload["matches"][0]["path"], json!("Team/Roster.md"));
 
-    // Truncation is REPORTED on a multi-mount vault, because the merged walk is ordered by
-    // logical path: a full result set is the alphabetically first `limit` matches, and a whole
-    // mount can sit past the cut.
+    // The continuation crosses a mount boundary.
     let response = tool_call(&state, "find_files", json!({"query": ".md", "limit": 2})).await;
     let payload = structured(&response);
     assert_eq!(payload["count"], json!(2), "{payload}");
     assert_eq!(payload["truncated"], json!(true), "{payload}");
-    assert!(
-        payload["truncationNote"]
-            .as_str()
-            .expect("a truncation note")
-            .contains("alphabetically first"),
-        "{payload}"
-    );
-    // And the notes that survived are the alphabetically first ones -- the team mount is
-    // entirely absent, which is exactly what the note warns about.
+    let rest = tool_call(
+        &state,
+        "find_files",
+        json!({"query":".md","cursor":payload["nextCursor"]}),
+    )
+    .await;
+    assert_eq!(structured(&rest)["matches"][0]["path"], "Team/Charter.md");
+    assert_eq!(structured(&rest)["count"], 2);
+    assert_eq!(structured(&rest)["truncated"], false);
     let paths: Vec<&str> = payload["matches"]
         .as_array()
         .expect("matches")
@@ -1786,10 +1779,10 @@ async fn the_write_tools_work_end_to_end_on_a_writable_couchdb_mount() {
     assert!(text.contains("## Status"), "{text}");
     assert!(text.contains("Green."), "{text}");
 
-    // A session note, whose path is derived rather than given.
+    // A session uses an explicit path on the writable mount.
     let session = tool_call(
         &state,
-        "upsert_session_note",
+        "upsert_note",
         json!({"path": "LiveSync/Sessions/Today.md", "content": "Session body.\n"}),
     )
     .await;
@@ -2468,10 +2461,7 @@ async fn vault_info_reports_write_capabilities_per_mount() {
 
 /// `grep_search` scoped to a CouchDB mount is SERVED, with context and logical paths.
 ///
-/// This replaced a refusal. The mount has no files for ripgrep to open, so the backend
-/// imitates ripgrep over note text read back through the sidecar — and the caller
-/// cannot tell, which is the whole point: same matches, same context, same
-/// `exhaustive`-by-omission payload shape.
+/// This mount matches text read through the sidecar with explicit coverage.
 ///
 /// # Which path actually serves it, verified rather than assumed
 ///
@@ -2526,10 +2516,8 @@ async fn grep_scoped_to_a_couchdb_mount_is_served_by_the_virtual_grep() {
         json!(""),
         "the blank line under the heading: {charter}"
     );
-    // A full scan, so the payload keeps grep's frozen "exhaustive by omission" shape:
-    // no `exhaustive` key, no `candidateCount`, nothing about being degraded. This is
-    // what distinguishes it from the Algolia mount's candidate-bounded grep.
-    for absent in ["exhaustive", "candidateCount", "exhaustiveNote", "degraded"] {
+    assert_eq!(payload["exhaustive"], true);
+    for absent in ["candidateCount", "exhaustiveNote", "degraded"] {
         assert!(
             payload.get(absent).is_none(),
             "an exhaustive grep must not carry {absent}: {payload}"
@@ -2596,7 +2584,7 @@ async fn an_unscoped_federated_grep_includes_the_couchdb_mounts_hits() {
     // Every mount answered, so the answer is neither degraded nor short.
     assert!(payload.get("missingBackends").is_none(), "{payload}");
     assert!(payload.get("degraded").is_none(), "{payload}");
-    assert!(payload.get("exhaustive").is_none(), "{payload}");
+    assert_eq!(payload["exhaustive"], true, "{payload}");
 }
 
 /// The capability is reported through `vault_info`, so a client can see WHY grep works
@@ -3525,11 +3513,7 @@ async fn grep_scoped_to_an_algolia_mount_runs_and_refuses_honestly() {
 
 /// A grep served by a mount that cannot read every file SAYS SO, in the payload.
 ///
-/// `grep_search` has always meant ripgrep, so a caller treats an empty or short result as
-/// proof of absence. On this mount it is not, and 5b could only say so in a log line
-/// nobody reads. Both halves are asserted: the shared mount reports itself bounded, and
-/// the filesystem root's payload is UNCHANGED — the keys simply do not appear, which is
-/// what keeps the frozen grep behaviour frozen.
+/// Candidate counts are specific to bounded mounts. Both shapes report coverage.
 #[tokio::test]
 async fn grep_on_an_algolia_mount_reports_that_it_is_not_exhaustive() {
     let fixture = AlgoliaFixture::new("algolia-grep-honesty").await;
@@ -3570,11 +3554,7 @@ async fn grep_on_an_algolia_mount_reports_that_it_is_not_exhaustive() {
         "the note must say what a short result does not prove, and what to use instead: {note}"
     );
 
-    // A FILESYSTEM-served grep's payload is byte-for-byte the one it always had: no
-    // `exhaustive`, no `candidateCount`, no note. That asymmetry is what keeps the frozen
-    // grep behaviour frozen, and it is asserted on a filesystem mount rather than on this
-    // fixture's root because a root-mount grep cannot be glob-scoped on a multi-mount
-    // vault (the root's subtree contains every other mount, so the router refuses it).
+    // Filesystem coverage is explicit and has no candidate cap.
     let plain = Fixture::new("grep-exhaustive-unchanged");
     let plain_state = plain.state().await;
     let response = tool_call(
@@ -3588,10 +3568,11 @@ async fn grep_on_an_algolia_mount_reports_that_it_is_not_exhaustive() {
         !payload["matches"].as_array().expect("matches").is_empty(),
         "{payload}"
     );
-    for absent in ["exhaustive", "candidateCount", "exhaustiveNote"] {
+    assert_eq!(payload["exhaustive"], true);
+    for absent in ["candidateCount", "exhaustiveNote"] {
         assert!(
             payload.get(absent).is_none(),
-            "an exhaustive grep's payload must be unchanged, but it carries {absent}: {payload}"
+            "an exhaustive grep must omit {absent}: {payload}"
         );
     }
 }
@@ -5290,4 +5271,417 @@ async fn both_zero_weights_do_not_require_native_backend_recall() {
         assert_eq!(payload["degraded"], json!(false), "{payload}");
         assert!(payload.get("missingBackends").is_none(), "{payload}");
     }
+}
+
+// Live scans: drive the JSON-RPC handler, including its response shape.
+async fn page(state: &AppState, tool: &str, args: Value) -> Value {
+    let response = tool_call(state, tool, args).await;
+    let payload = structured(&response);
+    assert_eq!(payload["consistency"], "live");
+    assert_eq!(payload["truncated"], payload["nextCursor"].is_string());
+    assert_eq!(
+        payload["count"],
+        payload["matches"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap(),
+        *payload
+    );
+    payload.clone()
+}
+
+#[tokio::test]
+async fn live_seek_past_a_directory_keeps_the_last_sibling() {
+    let f = Fixture::new("live-sibling");
+    let state = f.state().await;
+    for n in 0..257 {
+        fs::write(f.root_vault.join(format!("Z{n:03}.md")), "").unwrap();
+    }
+    let mut args = json!({"query":"Deep|Z256","mode":"regex","limit":1});
+    let first = page(&state, "find_files", args.clone()).await;
+    assert_eq!(first["matches"][0]["path"], "Notes/Deep.md");
+    args["cursor"] = first["nextCursor"].clone();
+    let empty = page(&state, "find_files", args.clone()).await;
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["truncated"], true);
+    args["cursor"] = empty["nextCursor"].clone();
+    let tail = page(&state, "find_files", args).await;
+    assert_eq!(tail["matches"][0]["path"], "Z256.md");
+}
+
+#[tokio::test]
+async fn live_static_corpus_crosses_both_caps_in_order() {
+    let f = Fixture::new("live-caps");
+    let state = f.state().await;
+    let mut expected = Vec::new();
+    for n in 0..381 {
+        let path = format!("Notes/A{n:03}.md");
+        fs::write(f.root_vault.join(&path), "a\n").unwrap();
+        expected.push(path);
+    }
+    let mut args = json!({"query":"Notes/A","limit":999});
+    let mut seen = Vec::new();
+    loop {
+        let p = page(&state, "find_files", args.clone()).await;
+        assert_eq!(p["limitRequested"], 999);
+        assert_eq!(p["limit"], 200);
+        assert_eq!(p["exhaustive"], true);
+        seen.extend(
+            p["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["path"].as_str().unwrap().to_string()),
+        );
+        if !p["truncated"].as_bool().unwrap() {
+            break;
+        }
+        args["cursor"] = p["nextCursor"].clone();
+        assert!(seen.len() <= expected.len());
+    }
+    assert_eq!(seen, expected);
+    if !state.rg_available {
+        return;
+    }
+    fs::write(f.team_vault.join("Lines.txt"), "Été été\r\n".repeat(1001)).unwrap();
+    let mut args = json!({"query":"été","glob":"Team/*.txt","regex":true,"contextLines":1,"limit":1000,"format":"compact"});
+    let mut seen = 0;
+    for count in [500, 500, 1] {
+        let p = page(&state, "grep_search", args.clone()).await;
+        assert_eq!(p["limitRequested"], 1000);
+        assert_eq!(p["limit"], 500);
+        assert_eq!(p["count"], count);
+        assert_eq!(p["exhaustive"], true);
+        for m in p["matches"].as_array().unwrap() {
+            seen += 1;
+            assert_eq!(m["lineNumber"], seen);
+            assert_eq!(m["lineText"], "Été été\r");
+            assert_eq!(m["submatches"][1]["start"], 6);
+            if seen > 1 {
+                assert_eq!(m["contextBefore"][0]["lineText"], "Été été");
+            }
+            if seen < 1001 {
+                assert_eq!(m["contextAfter"][0]["lineNumber"], seen + 1);
+            }
+        }
+        args["cursor"] = p["nextCursor"].clone();
+    }
+    assert_eq!(seen, 1001);
+    assert!(args["cursor"].is_null());
+}
+
+#[tokio::test]
+async fn live_frontier_ignores_earlier_inserts_and_deletes_and_allows_rename() {
+    let f = Fixture::new("live-frontier");
+    let state = f.state().await;
+    let p = page(&state, "find_files", json!({"query":".md","limit":2})).await;
+    fs::remove_file(f.root_vault.join("Notes/Deep.md")).unwrap();
+    fs::write(f.root_vault.join("Before.md"), "").unwrap();
+    fs::write(f.root_vault.join("Another.md"), "").unwrap();
+    fs::rename(f.root_vault.join("Root.md"), f.root_vault.join("Z.md")).unwrap();
+    let rest = page(
+        &state,
+        "find_files",
+        json!({"query":".md","limit":3,"cursor":p["nextCursor"]}),
+    )
+    .await;
+    let names = rest["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Z.md", "Team/Charter.md", "Team/Roster.md"]);
+    assert_eq!(rest["truncated"], false);
+}
+
+#[tokio::test]
+async fn live_changed_note_never_reuses_old_line_or_context() {
+    let f = Fixture::new("live-changed");
+    let state = f.state().await;
+    if !state.rg_available {
+        return;
+    }
+    let current = f.team_vault.join("Charter.md");
+    fs::write(&current, "one\nhit\nhit\n").unwrap();
+    fs::write(f.team_vault.join("Roster.md"), "hit last\n").unwrap();
+    let mut args = json!({"query":"hit","glob":"Team/*.md","contextLines":1,"limit":1});
+    let p = page(&state, "grep_search", args.clone()).await;
+    args["cursor"] = p["nextCursor"].clone();
+    args["limit"] = json!(8);
+    let unchanged = page(&state, "grep_search", args.clone()).await;
+    assert_eq!(unchanged["matches"][0]["lineNumber"], 3);
+    for (field, value) in [
+        ("query", json!("Hit")),
+        ("contextLines", json!(0)),
+        ("glob", json!("*.md")),
+        ("includeText", json!(false)),
+        ("regex", json!(true)),
+        ("format", json!("compact")),
+    ] {
+        let mut bad = args.clone();
+        bad[field] = value;
+        assert!(error_message(&tool_call(&state, "grep_search", bad).await)
+            .starts_with("invalid_cursor"));
+    }
+    let mut invalid = args.clone();
+    invalid["cursor"] = json!(format!("A{}", args["cursor"].as_str().unwrap()));
+    assert!(
+        error_message(&tool_call(&state, "grep_search", invalid).await)
+            .starts_with("invalid_cursor")
+    );
+    assert!(
+        error_message(&tool_call(&state, "find_files", args.clone()).await)
+            .starts_with("invalid_cursor")
+    );
+    fs::write(&current, "two\nhit\nhit\n").unwrap();
+    let changed = tool_call(&state, "grep_search", args.clone()).await;
+    let err = error_message(&changed);
+    assert!(
+        err.starts_with("note_changed") && err.contains("Team/Charter.md"),
+        "{err}"
+    );
+    args["onNoteChanged"] = json!("restart");
+    let restarted = page(&state, "grep_search", args.clone()).await;
+    assert_eq!(restarted["matches"][0]["lineNumber"], 2);
+    assert_eq!(
+        restarted["matches"][0]["contextBefore"][0]["lineText"],
+        "two"
+    );
+    assert_eq!(restarted["count"], 3);
+    // The client has discarded old lines. An exact restoration between
+    // notification and recovery must still restart at the beginning.
+    fs::write(&current, "one\nhit\nhit\n").unwrap();
+    let restored = page(&state, "grep_search", args.clone()).await;
+    assert_eq!(restored["matches"][0]["lineNumber"], 2);
+    fs::write(&current, "x".repeat(4 * 1024 * 1024 + 1)).unwrap();
+    args.as_object_mut().unwrap().remove("onNoteChanged");
+    let changed = tool_call(&state, "grep_search", args.clone()).await;
+    assert!(error_message(&changed).starts_with("note_changed"));
+    args["onNoteChanged"] = json!("restart");
+    let too_large = tool_call(&state, "grep_search", args.clone()).await;
+    assert!(error_message(&too_large).starts_with("scan_capacity"));
+    args["onNoteChanged"] = json!("skip");
+    let skipped = page(&state, "grep_search", args.clone()).await;
+    assert_eq!(skipped["matches"][0]["path"], "Team/Roster.md");
+    assert_eq!(skipped["exhaustive"], false);
+    fs::remove_file(current).unwrap();
+    let removed = page(&state, "grep_search", args).await;
+    assert_eq!(removed["count"], 1);
+    assert_eq!(removed["skippedChangedNote"], true);
+}
+
+#[tokio::test]
+async fn live_sparse_grep_and_large_atomic_matches_are_bounded() {
+    let f = Fixture::new("live-budgets");
+    let state = f.state().await;
+    if !state.rg_available {
+        return;
+    }
+    let path = f.team_vault.join("Sparse.md");
+    fs::write(&path, format!("{}hit\n", "x\n".repeat(65536))).unwrap();
+    let mut args = json!({"query":"hit","glob":"Team/Sparse.md"});
+    for _ in 0..2 {
+        let p = page(&state, "grep_search", args.clone()).await;
+        assert_eq!(p["count"], 0);
+        assert_eq!(p["truncated"], true);
+        args["cursor"] = p["nextCursor"].clone();
+    }
+    let last = page(&state, "grep_search", args).await;
+    assert_eq!(last["matches"][0]["lineNumber"], 65537);
+    assert_eq!(last["truncated"], false);
+    for content in [
+        "x".repeat(140_000),
+        "hit".repeat(4097),
+        "x\n".repeat(2_100_000),
+    ] {
+        fs::write(&path, content).unwrap();
+        let reply = tool_call(
+            &state,
+            "grep_search",
+            json!({"query":"hit","glob":"Team/Sparse.md"}),
+        )
+        .await;
+        assert!(error_message(&reply).contains("scan_capacity"), "{reply}");
+    }
+}
+
+async fn check_remote_pages(state: &AppState, mount: &str, bounded: bool) {
+    for name in ["B", "A"] {
+        let reply = tool_call(
+            state,
+            "upsert_note",
+            json!({
+                "path": format!("{mount}/Page/{name}.md"), "content": "uniquephrase\nuniquephrase\n"
+            }),
+        )
+        .await;
+        assert!(structured(&reply)["created"].as_bool().unwrap());
+    }
+    let first = page(state, "find_files", json!({"query":"Page/","limit":1})).await;
+    assert_eq!(first["matches"][0]["path"], format!("{mount}/Page/A.md"));
+    let second = page(
+        state,
+        "find_files",
+        json!({"query":"Page/","cursor":first["nextCursor"]}),
+    )
+    .await;
+    assert_eq!(second["matches"][0]["path"], format!("{mount}/Page/B.md"));
+    assert_eq!(second["truncated"], false);
+    assert_eq!(second["exhaustive"], true);
+    let mut args = json!({"query":"uniquephrase","glob":format!("{mount}/Page/*.md"),"limit":1});
+    let mut observed = vec![];
+    for _ in 0..4 {
+        let p = page(state, "grep_search", args.clone()).await;
+        assert_eq!(p["exhaustive"], !bounded);
+        assert_eq!(p["candidateCount"].is_number(), bounded);
+        assert_eq!(p["count"], 1);
+        observed.push((
+            p["matches"][0]["path"].as_str().unwrap().to_string(),
+            p["matches"][0]["lineNumber"].as_u64().unwrap(),
+        ));
+        args["cursor"] = p["nextCursor"].clone();
+    }
+    let a = format!("{mount}/Page/A.md");
+    let b = format!("{mount}/Page/B.md");
+    assert_eq!(
+        observed,
+        vec![(a.clone(), 1), (a, 2), (b.clone(), 1), (b, 2)]
+    );
+    assert!(args["cursor"].is_null());
+}
+
+#[tokio::test]
+async fn live_algolia_pages_keep_candidate_coverage() {
+    let fixture = AlgoliaFixture::new("live-algolia").await;
+    check_remote_pages(&fixture.state_writable(true).await, "_Shared", true).await;
+}
+
+#[tokio::test]
+async fn live_couchdb_pages_seek_in_the_logical_namespace() {
+    if !node_available() {
+        return;
+    }
+    let fixture = CouchdbFixture::new("live-couch");
+    check_remote_pages(&fixture.state_writable(true).await, "LiveSync", false).await;
+}
+
+#[tokio::test]
+async fn live_missing_mount_is_reported_through_to_the_final_page() {
+    if !node_available() {
+        return;
+    }
+    let fixture = CouchdbFixture::new("live-offline");
+    let flag = fixture.secrets.with_file_name("offline");
+    fs::write(&fixture.stub, gated_stub_sidecar(&flag)).unwrap();
+    let mut config = fixture.config();
+    config.mounts.swap(0, 1);
+    let state = couchdb_state_from(&fixture, config).await;
+    for name in ["find_files", "grep_search"] {
+        if name == "grep_search" && !state.rg_available {
+            continue;
+        }
+        let mut args = json!({"query":if name == "find_files" {".md"} else {"note"},"limit":1});
+        let p = page(&state, name, args.clone()).await;
+        assert_eq!(p["truncated"], true, "{p}");
+        args["cursor"] = p["nextCursor"].clone();
+        args["limit"] = json!(20);
+        let last = page(&state, name, args).await;
+        assert_eq!(last["truncated"], false);
+        for p in [p, last] {
+            assert_eq!(p["missingBackends"], json!(["live"]), "{p}");
+            assert_eq!(p["degraded"], true);
+            assert_eq!(p["exhaustive"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_projection_and_output_budgets_leave_lines_indivisible() {
+    let f = Fixture::new("live-output");
+    let state = f.state().await;
+    if !state.rg_available {
+        return;
+    }
+    let content = format!("hit {}\n", "z".repeat(16_384)).repeat(50);
+    fs::write(f.team_vault.join("Review.md"), content).unwrap();
+    let mut args =
+        json!({"query":"hit","glob":"Team/Review.md","limit":50,"contextLines":4,"maxTextChars":2});
+    let mut count = 0;
+    for _ in 0..10 {
+        let p = page(&state, "grep_search", args.clone()).await;
+        assert!(p["count"].as_u64().unwrap() < 50);
+        for line in p["matches"].as_array().unwrap() {
+            count += 1;
+            assert_eq!(line["lineNumber"], count);
+            assert_eq!(line["lineTextTruncated"], true);
+            assert_eq!(line["submatches"][0]["text"], "hit");
+        }
+        if p["truncated"] == false {
+            break;
+        }
+        args["cursor"] = p["nextCursor"].clone();
+    }
+    assert_eq!(count, 50);
+}
+
+#[tokio::test]
+async fn live_path_order_glob_scope_and_ignored_subtrees() {
+    let f = Fixture::new("live-paths");
+    let state = f.state().await;
+    for path in [
+        "P.md",
+        "P/F.md",
+        "P/Nested/Z.md",
+        "P-1.md",
+        "P0.md",
+        ".obsidian/Private.md",
+        ".git/Hidden.md",
+    ] {
+        let file = f.team_vault.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "OnlyHere\n").unwrap();
+    }
+    let p = page(&state, "find_files", json!({"query":"Team/P"})).await;
+    let paths = p["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "Team/P-1.md",
+            "Team/P.md",
+            "Team/P/F.md",
+            "Team/P/Nested/Z.md",
+            "Team/P0.md"
+        ]
+    );
+    if !state.rg_available {
+        return;
+    }
+    for (glob, count) in [
+        ("Team/*.md", 3),
+        ("Team/P/*.md", 1),
+        ("Team/P/**/*.md", 2),
+        ("Team/**/*.md", 5),
+    ] {
+        let p = page(
+            &state,
+            "grep_search",
+            json!({"query":"OnlyHere","glob":glob,"caseSensitive":true}),
+        )
+        .await;
+        assert_eq!(p["count"], count, "{p}");
+    }
+    let p = page(
+        &state,
+        "grep_search",
+        json!({"query":"onlyhere","glob":"Team/**/*.md","caseSensitive":true}),
+    )
+    .await;
+    assert_eq!(p["count"], 0);
 }

@@ -171,12 +171,7 @@ impl AppState {
         };
         if !matches!(
             name,
-            "upsert_note"
-                | "upsert_session_note"
-                | "edit_note"
-                | "rename_note"
-                | "delete_note"
-                | "request_vault_upload"
+            "upsert_note" | "edit_note" | "rename_note" | "delete_note" | "request_vault_upload"
         ) {
             return Ok(args);
         }
@@ -196,35 +191,13 @@ impl AppState {
                 .iter()
                 .find(|m| m.id == id)
                 .context("access denied")?;
-            for key in ["path", "folder", "from", "to"] {
+            for key in ["path", "from", "to"] {
                 if let Some(path) = args.get(key).and_then(Value::as_str).map(str::to_owned) {
                     args[key] = json!(mount.to_logical(&path));
                 }
             }
         } else if explicit.is_some() {
             bail!("no default vault configured");
-        }
-        if name == "upsert_session_note"
-            && args.get("path").is_none()
-            && args.get("folder").is_none()
-        {
-            let id = default
-                .as_deref()
-                .or_else(|| {
-                    if self.router.mounts().len() == 1 {
-                        Some(self.router.mounts()[0].id.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .context("session destination is ambiguous; select a folder or default vault")?;
-            let mount = self
-                .router
-                .mounts()
-                .iter()
-                .find(|m| m.id == id)
-                .context("access denied")?;
-            args["folder"] = json!(mount.to_logical("_Agent/Sessions"));
         }
         Ok(args)
     }
@@ -386,7 +359,6 @@ impl AppState {
         let write = matches!(
             name,
             "upsert_note"
-                | "upsert_session_note"
                 | "edit_note"
                 | "rename_note"
                 | "delete_note"
@@ -406,9 +378,7 @@ impl AppState {
             }
         }
         if write && name != "rename_note" && !args.get("path").is_some_and(Value::is_string) {
-            // Session-note folder/topic writes must explicitly select an authorized mount.
-            let path = args.get("folder").and_then(Value::as_str).unwrap_or("");
-            self.check_path(path, Action::Write)?;
+            bail!("a write requires an explicit path");
         }
         if name == "build_index" {
             for mount in self.router.mounts() {
@@ -442,8 +412,39 @@ struct GrantedBackend {
     principal: Principal,
     mount: String,
 }
+impl GrantedBackend {
+    fn require_read(&self) -> Result<(), BackendError> {
+        if self
+            .store
+            .permits(&self.principal, &self.mount, Action::Read)
+            .unwrap_or(false)
+        {
+            Ok(())
+        } else {
+            Err(BackendError::Unsupported("access denied".into()))
+        }
+    }
+}
+
 #[async_trait]
 impl VaultBackend for GrantedBackend {
+    fn candidate_limited_grep(&self) -> bool {
+        self.inner.candidate_limited_grep()
+    }
+
+    async fn seek(
+        &self,
+        range: deep_obsidian_backend::scan::Range<'_>,
+    ) -> Result<deep_obsidian_backend::scan::Keys, BackendError> {
+        self.require_read()?;
+        self.inner.seek(range).await
+    }
+
+    async fn scan_text(&self, path: &str) -> Result<Option<String>, BackendError> {
+        self.require_read()?;
+        self.inner.scan_text(path).await
+    }
+
     fn storage_id(&self) -> String {
         // The wrapper serves the SAME storage as its inner backend: a scoped
         // principal and the principal-free state must agree on which note a

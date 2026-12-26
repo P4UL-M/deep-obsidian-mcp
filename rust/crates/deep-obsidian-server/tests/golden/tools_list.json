@@ -63,31 +63,7 @@
     "hasExecution": true,
     "inputSchemaKeys": [
       "$schema",
-      "properties",
-      "required",
-      "type"
-    ],
-    "name": "upsert_session_note",
-    "properties": [
-      "content",
-      "dryRun",
-      "expectedHash",
-      "folder",
-      "path",
-      "preserveManualNotes",
-      "topic",
-      "verbosity"
-    ],
-    "required": [
-      "content"
-    ]
-  },
-  {
-    "hasAnnotations": true,
-    "hasDescription": true,
-    "hasExecution": true,
-    "inputSchemaKeys": [
-      "$schema",
+      "additionalProperties",
       "oneOf",
       "properties",
       "required",
@@ -101,8 +77,8 @@
       "expectedHash",
       "frontmatter",
       "path",
-      "preserveManualNotes",
-      "title"
+      "title",
+      "verbosity"
     ],
     "required": [
       "path"
@@ -226,6 +202,7 @@
     ],
     "name": "find_files",
     "properties": [
+      "cursor",
       "limit",
       "mode",
       "query"

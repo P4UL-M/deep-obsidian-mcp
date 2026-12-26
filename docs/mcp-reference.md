@@ -11,8 +11,7 @@ and usage, see the top-level [USAGE.md](../USAGE.md).
 - `list_children` — list a folder's contents (`foldersOnly:true` for subfolders only)
 - `read_file` — read a whole note or a line range (`startLine`/`endLine`)
 - `find_files` — find notes by substring or regex path match
-- `grep_search` — search note contents with ripgrep (or, on a CouchDB mount, an exhaustive
-  imitation of it — see "Line search per mount kind")
+- `grep_search` — search live note contents by matching line
 - `build_index` — force an explicit index rebuild
 - `hybrid_search` — BM25 + semantic ranking (`bm25Weight:0` = semantic-only, `semanticWeight:0` = BM25-only)
 - `related_notes` — notes related by subject similarity
@@ -20,20 +19,14 @@ and usage, see the top-level [USAGE.md](../USAGE.md).
 - `upsert_note` — create/update a markdown note
 - `edit_note` — change part of a note, addressed literally (`old`/`new`) or by heading
 - `request_vault_upload` — mint an out-of-band upload URL for binary/large files
-- `upsert_session_note` — create/update a session note
 
 ### Conditionally advertised tools
 
-`tools/list` is computed once per process, and exactly three things may change what it
-contains. Everything else about it is frozen. The rule throughout: **a tool that could only
-ever refuse is not advertised.**
+The server builds `tools/list` for the caller's current mounts.
 
-1. **ripgrep** — `grep_search` exists if and only if the ROOT mount declares
-   `grep-search`, which on a filesystem root means a working `rg` was resolved. It is
-   omitted rather than advertised-and-failing. A non-root CouchDB mount declares
-   `grep-search` without needing `rg` (it imitates it in-process), but `tools/list` cannot
-   say "available for some paths", so registration stays keyed on the root; per-mount truth
-   is in `vault_info.mounts[].capabilities`.
+1. **Line search** — at least one authorized mount must support `grep-search`.
+   Filesystem mounts still require a resolved `rg` for this capability.
+   CouchDB and Algolia supply it independently.
 2. **multiple mounts** — a multi-mount vault adds a required `scope` argument to the recall
    tools that rank (`hybrid_search`, `load_knowledge`, `search_artifacts`). It adds no tool
    and removes none; a single-mount vault's list is unchanged.
@@ -147,31 +140,47 @@ behavior. Keep `expectedHash` and backend revision/CAS guards. Ordinary filesyst
 writes still use their existing write mechanics; this adds no cross-process
 atomicity guarantee.
 
-### Payload fields appear only when they are true
+### Enumerating paths and matching lines
 
-An incomplete answer must say so; a complete one must not carry the apparatus for saying so.
-So these fields are absent unless they describe the actual case, and a backend that cannot
-produce that case emits payloads byte-identical to the ones it always emitted:
+Only `find_files` and `grep_search` accept `cursor`. Use the same tool, identity,
+filters and text options on each page. The caller can change `limit`.
 
-- `list_children` gains `foldersTruncated` / `foldersTruncatedReason` only when a mount could
-  not enumerate every subfolder. A mount whose folders are real directories never sets it.
-- `grep_search` gains `exhaustive: false`, `candidateCount` and `exhaustiveNote` only when the
-  search could not read every line in scope. A ripgrep-served search emits none of them, so
-  an absent `exhaustive` still means exhaustive.
+| Tool | One result | Default limit | Maximum |
+| --- | --- | ---: | ---: |
+| `find_files` | One Markdown path, matched against the logical name | 20 | 200 |
+| `grep_search` | One matching line with all its byte ranges and context | 50 | 500 |
 
-#### Line search per mount kind
+For example, start with `{"query":"[[","limit":200,"contextLines":1}` on
+`grep_search`. For the next page, send
+`{"query":"[[","limit":100,"contextLines":1,"cursor":"<nextCursor>"}`.
 
-The match shape is identical everywhere. What differs is completeness and cost:
+- Append `matches` in order. `count` is this page's length. `limit` is the effective
+  page size. `limitRequested` records a clamped request.
+- Continue **while `truncated` is true**, even after zero matches. Only then is
+  `nextCursor` present. It means more scope remains to scan. The next page may be empty.
+- Check **`exhaustive` separately**. It describes coverage across the traversal so far.
+  An exhaustive first page can be truncated. A final page can still be partial.
+  `degraded`, `missingBackends` and `degradationReason` identify failed mounts.
+  `candidateCount` counts candidate chunks on bounded mounts reached so far.
+  `lineTextTruncated` applies only to the projected text.
+- `consistency: "live"` uses configured mount order and bytewise mount-relative paths.
+  Inserting or deleting earlier paths cannot shift the next page. A late insertion
+  behind the frontier is missed. Renaming a seen note forward can repeat it.
+  There is no global revision guarantee.
+- If the server returns `note_changed`, retry the **same cursor** with
+  `"onNoteChanged":"restart"` to rescan that note from line one. Discard its old
+  lines first. To omit the rest of the note, use `"onNoteChanged":"skip"`.
+  This sets `skippedChangedNote: true` and `exhaustive: false`. Omit the recovery
+  option on subsequent pages. A removed note can be skipped.
+- Each continuation expires after ten minutes. A restart, mount reload, changed
+  access, tampering or different filters invalidate it. Start a new traversal after
+  `expired_cursor` or `invalid_cursor`. Retry the same page after `scan_busy`.
+  A timeout or capacity error never certifies completion. Narrow the scope or
+  context when necessary.
 
-| Mount | How | Exhaustive? | Cost |
-|---|---|---|---|
-| Filesystem | spawns `rg` | yes | one tree walk |
-| CouchDB (LiveSync) | exhaustive virtual scan: manifest → `glob` pre-filter → read every candidate note through the sidecar and match in-process | yes | **a full corpus read per query**; no cache. Narrow the `glob` or lower the `limit` |
-| Algolia | candidate-bounded: top-200 lexical prefilter, then the pattern | **no** | one search request |
-
-So a CouchDB grep is complete (no `exhaustive` key, like ripgrep's) but slow on a large
-vault, and an Algolia grep is fast but reports `exhaustive: false` with a `candidateCount`.
-An unscoped grep on a multi-mount vault concatenates every mount's matches in config order.
+See the [backend costs and budgets](behavior-contract.md#line-search-per-backend).
+`list_children` still reports `foldersTruncated` and `foldersTruncatedReason`
+when a provider caps folder enumeration.
 
 #### Recall on a native-recall mount
 
@@ -219,8 +228,7 @@ must either declare the argument that fetches them or offer no cursor at all.
   an anchor became ambiguous through duplication (do not retry), or the
   concurrent write already produced the intended result (nothing to retry).
   Preview diffs and failure diagnostics are bounded with a truncation notice.
-- **Every markdown write reports what it changed.** `upsert_note`, `edit_note`,
-  `edit_note` and `upsert_session_note` return `added` and `removed`
+- **Markdown write counts.** `upsert_note` and `edit_note` return `added` and `removed`
   line counts, on applied writes and not only on `dryRun` — the accident worth
   catching happens on the write that was not previewed. `previousHash` and
   `newHash` cannot serve this purpose: both are opaque and both change on any
@@ -242,12 +250,11 @@ must either declare the argument that fetches them or offer no cursor at all.
   Use the new returned `curlExample` rather than the old token-in-URL format.
 - **`list_children`** — inspect real vault structure instead of inferring it from
   search (`foldersOnly:true` lists only subfolders).
-- **`upsert_session_note`** accepts either:
-  - `topic` + `folder` to derive the canonical `Session - <slug>.md` path, or
-  - an explicit vault-relative `path` to update a known note deterministically
-    (takes precedence over `topic`/`folder`).
-  It writes the markdown body as-is and does **not** auto-insert a title —
-  include one only if you want it saved.
+- **Session capture** uses `upsert_note` with an explicit Markdown path and full
+  content for creation. Reuse that path, read the current hash and apply a
+  targeted `edit_note` with `expectedHash` for subsequent updates. Verify the
+  affected text with `read_file`. Full replacements have no reserved headings
+  or automatic merge. Unknown replacement arguments are rejected before writing.
 
 ## Resources
 

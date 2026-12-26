@@ -556,6 +556,55 @@ impl AlgoliaVaultBackend {
 
 #[async_trait::async_trait]
 impl VaultBackend for AlgoliaVaultBackend {
+    fn candidate_limited_grep(&self) -> bool {
+        true
+    }
+
+    async fn seek(&self, range: crate::scan::Range<'_>) -> Result<crate::scan::Keys, BackendError> {
+        deep_obsidian_algolia::client::with_response_limit(8 * 1024 * 1024, async {
+            if let Some(grep) = range.grep {
+                let (paths, count) = grep::scan_candidates(self, grep).await?;
+                let mut keys = range.sorted(&paths, String::as_str, |p| {
+                    reads::is_markdown_path(p) && !reads::path_is_filtered(p)
+                })?;
+                keys.candidates = Some(count);
+                Ok(keys)
+            } else {
+                reads::scan_catalog(self, range).await
+            }
+        })
+        .await
+    }
+
+    async fn scan_text(&self, path: &str) -> Result<Option<String>, BackendError> {
+        deep_obsidian_algolia::client::with_response_limit(8 * 1024 * 1024, async {
+            let head = versioning::fetch_head(self, path)
+                .await?
+                .filter(|h| !h.deleted)
+                .ok_or_else(|| note_not_found(path))?;
+            let chunks =
+                reads::fetch_version_chunks(self, self.index(), path, &head.version_id).await?;
+            if chunks.len() != head.chunk_count {
+                return Err(BackendError::Message("incomplete Algolia note".into()));
+            }
+            let mut bytes = 0;
+            for (start, _, text) in &chunks {
+                bytes += text.len();
+                if bytes > crate::scan::MAX_TEXT
+                    || start.saturating_add(text.lines().count()) > 256_000
+                {
+                    return Err(crate::scan::capacity());
+                }
+            }
+            let text = reads::reassemble_chunks(chunks);
+            if text.len() > crate::scan::MAX_TEXT {
+                return Err(BackendError::ScanTextTooLarge);
+            }
+            Ok(Some(text))
+        })
+        .await
+    }
+
     fn storage_id(&self) -> String {
         self.storage_identity.clone()
     }
@@ -954,6 +1003,10 @@ pub(crate) fn map_algolia<T>(result: Result<T, AlgoliaError>) -> Result<T, Backe
 /// server reads as "the destination is free" on the write path. Absence is minted by
 /// [`note_not_found`] instead, at the one site that actually establishes it.
 fn map_algolia_error(error: AlgoliaError) -> BackendError {
+    if matches!(&error, AlgoliaError::InvalidResponse(reason) if reason.starts_with("scan_capacity:"))
+    {
+        return BackendError::ScanCapacity;
+    }
     BackendError::Message(format!("algolia mount error: {error}"))
 }
 

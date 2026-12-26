@@ -309,8 +309,59 @@ impl FilesystemVaultBackend {
     }
 }
 
+// A dropped request cannot abort an in-flight OS call. Keep the permit
+// inside the blocking task so cancellation cannot create unlimited workers.
+static SCAN_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 #[async_trait::async_trait]
 impl VaultBackend for FilesystemVaultBackend {
+    async fn seek(&self, range: crate::scan::Range<'_>) -> Result<crate::scan::Keys, BackendError> {
+        let root = self.vault_path.clone();
+        let index = self.index_dir.clone();
+        let key = range.key.to_owned();
+        let inclusive = range.inclusive;
+        let glob = range.grep.map(|g| {
+            g.glob
+                .unwrap_or(crate::virtual_grep::DEFAULT_GLOB)
+                .to_owned()
+        });
+        let deadline = range.deadline;
+        let permit = SCAN_WORKERS
+            .acquire()
+            .await
+            .expect("permanent scan semaphore");
+        let (cancel, _receiver) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::scan::directory_keys(
+                &root,
+                index.as_deref(),
+                &key,
+                inclusive,
+                glob.as_deref(),
+                deadline,
+                || cancel.is_closed(),
+            )
+        })
+        .await
+        .map_err(|e| BackendError::Message(e.to_string()))?
+    }
+
+    async fn scan_text(&self, path: &str) -> Result<Option<String>, BackendError> {
+        let root = self.vault_path.clone();
+        let path = path.to_owned();
+        let permit = SCAN_WORKERS
+            .acquire()
+            .await
+            .expect("permanent scan semaphore");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::scan::read_file(&root, &path)
+        })
+        .await
+        .map_err(|e| BackendError::Message(e.to_string()))?
+    }
+
     fn storage_id(&self) -> String {
         format!(
             "fs:{:?}",

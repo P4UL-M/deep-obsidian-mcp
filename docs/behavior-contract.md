@@ -138,7 +138,6 @@ The black-box surface must preserve:
 - `upsert_note`
 - `edit_note`
 - `request_vault_upload`
-- `upsert_session_note`
 
 Conditionally advertised (see "Tool availability" below): `grep_search`, `delete_note`,
 `note_history`, `read_version`, `resolve_divergence`.
@@ -164,7 +163,7 @@ what it contains. Everything else about it is frozen.
    root on a host with no `rg`, plus a remote mount. That used to hide `grep_search` and now
    advertises it. Advertising is the honest answer, because an unscoped grep FEDERATES and
    tolerates a mount that cannot serve it — the capable mounts return their matches and the
-   incapable ones are named in the payload's `missingMounts` with `exhausted: false`. A
+   incapable ones are named in the payload's `missingBackends` with `exhaustive: false`. A
    caller gets real matches plus an explicit statement of what was not searched, instead of a
    tool that does not exist for a vault where most of it works. The converse — hiding the
    tool because SOME mount cannot grep — is rejected for the same reason: it would remove
@@ -233,56 +232,61 @@ Two consequences that are contract, not incidental:
 
 ### Line search per backend
 
-`grep_search` means the same thing to a caller on every mount — the same match shape, the
-same context, the same line numbers — but it is served three different ways, and only the
-honesty carriers in the payload distinguish them.
+The [enumeration contract](mcp-reference.md#enumerating-paths-and-matching-lines)
+applies to `find_files` and `grep_search`. The server consumes a strict range
+after the last scanned (mount, canonical path) key. A partially read note is
+the only inclusive seek. The server verifies the exact text with SHA-256 before
+using a byte position and line number. Context comes from that same read.
+Matching keeps CR in CRLF lines. Context strips CR. Submatch offsets are bytes.
 
-| Mount | How line search is served | Exhaustive? | Cost |
-| --- | --- | --- | --- |
-| Filesystem | `rg` is spawned over the vault directory | Yes | One process, one tree walk |
-| CouchDB (LiveSync) | An **exhaustive virtual scan**: the manifest supplies the corpus, the `glob` pre-filters it by path, then every surviving note is read back through the sidecar and matched line by line in-process, imitating ripgrep's own semantics | Yes | **One full corpus read per query** — a round trip per candidate note, decrypting on an E2EE vault. Narrow the `glob` or lower the `limit` to narrow the scan; there is no content cache |
-| Algolia | **Candidate-bounded**: a lexical prefilter pulls the top-200 chunks, then the pattern runs over those | No | One search request; a match the index ranked below the cap is not found |
+| Backend | Live seek and cost | Grep coverage |
+| --- | --- | --- |
+| Filesystem | Reopen the ancestors of the key, prune previous subtrees and keep a bounded set of the next siblings. Flat directories require another directory read. A directory prefix is itself a scan step. | Full text on files selected by ripgrep's ignore and override rules, including hidden files. The matcher runs in process with mount-relative globs. Binary files, symlinks, internal paths and the configured index are excluded. |
+| CouchDB | Seek by binary search in the sorted shared manifest when the change feed validates its epoch. A cold manifest needs a metadata walk. Without a live feed each page streams metadata into a bounded key window. | Visible live text entries, read individually through the sidecar after glob filtering. |
+| Algolia | For paths, binary search the generation-validated catalog. On a miss, page through path metadata. Without a sentinel, repeat that walk using a bounded window. For grep, repeat the bounded lexical search and seek within its sorted note identities. | Partial even on the last page. Up to 200 candidate chunks select notes. The server reads those notes at their current heads so overlapping chunks cannot duplicate lines. A regex needs a literal anchor. |
 
-Consequences a caller can rely on:
+The remote providers have no native seek by canonical path. A cold metadata
+walk may touch every record. A validated catalog belongs to the backend and is
+shared across tools. The server stores no per-search results, cursor registry
+or history of visited notes. A provider outage during a federated scan marks
+coverage partial through the last page. A scoped failure returns an error.
+An in-progress note cannot be silently discarded on a read failure.
 
-- A CouchDB-served grep emits NO `exhaustive` key, exactly like a ripgrep-served one,
-  because it did look everywhere. An Algolia-served one emits `exhaustive: false` plus
-  `candidateCount`.
-- The CouchDB scan runs in sorted path order, so a `limit`-truncated result is
-  deterministic. Ripgrep walks in parallel, so which matches survive a truncation there is
-  not. Neither claims to have stopped looking: `limit` truncates OUTPUT, and `exhaustive`
-  is about whether there was a candidate shortlist.
-- A federated (unscoped) grep concatenates every mount's matches in config order,
-  CouchDB mounts included. A mount whose grep FAILS is named in `missingBackends` with
-  `degraded: true` and `exhaustive: false`.
-- A CouchDB grep applies the same visibility rules as everything else on that mount:
-  tombstones, binary attachments, hidden paths and ignored directories are excluded.
-  Ripgrep is run with
-  `--hidden` and so does search hidden and ignored directories on a filesystem mount; it
-  also honours `.ignore`/`.gitignore` files, which have no equivalent in a LiveSync vault.
-  The `glob` — not the `.md` extension — decides which of the remaining entries are read,
-  so `glob: "*.txt"` reaches text notes on both kinds of mount.
+A service key authenticates and encrypts the position, with identity, current
+grants, tool, mount IDs, prefixes, storage identities and effective filters as
+associated data. Authorization is checked on every page and again before
+returning it. Use the same service instance throughout a traversal.
 
-### Payload additions are conditional on being true
+#### Scan limits
 
-An answer that is incomplete must say so, and an answer that is complete must not carry the
-apparatus for saying so. So these fields appear ONLY in the case they describe, and a
-backend that cannot produce that case emits payloads byte-identical to the ones it always
-emitted:
+- Each page may consume 256 path keys, 32,768 lines and 32 MiB of note reads.
+  The scanner reserves room for a 4 MiB note before opening it. A binary
+  detection is charged the full allowance. Match objects have a combined
+  2 MiB serialization budget before the MCP envelope and text copy.
+- A single indivisible result must fit. A note above 4 MiB, a line above
+  128 KiB or more than 4,096 submatches on one line returns a capacity error.
+  Query and glob limits are 8 KiB and 4 KiB. Paths are limited to 4 KiB.
+- A filesystem range inspects at most 250,000 directory entries. A cold
+  remote catalog has a 16 MiB metadata budget. Each Algolia scan response
+  is limited to 8 MiB. LiveSync checks the declared and assembled size.
+  These bounds do not limit allocations inside a remote database or its SDK.
+- A page has a 30 second timeout with cooperative checks inside scans.
+  Each service admits four active pages and 480 starts per second, with
+  two active pages and 120 starts per second per identity. No admission queue.
+  An OS read already in flight can finish after cancellation under a separate
+  four-worker limit.
+
+### Other conditional fields
 
 - `list_children` gains `foldersTruncated` / `foldersTruncatedReason` only when a mount
-  could not enumerate every subfolder. A mount whose directories are real directories never
-  sets it.
-- `grep_search` gains `exhaustive: false`, `candidateCount` and `exhaustiveNote` only when
-  the search could not read every line in scope. A ripgrep-served search emits none of them,
-  so an absent `exhaustive` continues to mean what it has always meant: exhaustive.
+  could not enumerate every subfolder.
 - `hybrid_search` and `load_knowledge` gain `nativeRecall`, `recallMode`, `mountId` and
   `exhausted` only when the answer came from a mount's OWN index rather than from the local
   one — and then omit `semanticBackend`, `degraded`, `semanticScore` and `bm25Score`, which
   describe the local ranker and would be fabricated values here.
 
 `exhaustive` and `exhausted` are different facts and must not be unified. `exhaustive:
-false` (grep) means the search did not look everywhere, so an empty result is not proof of
+false` (enumeration) means the search did not look everywhere, so an empty result is not proof of
 absence. `exhausted: false` (recall) means the search looked everywhere and there are simply
 more results than `limit` asked for.
 
@@ -292,7 +296,9 @@ all.
 
 `upsert_note` must preserve explicit author control. If `content` is provided, it must be written as-is. If `title` or `frontmatter` are provided, they must only be written when explicitly requested. `content` and the compose fields (`body`/`title`/`frontmatter`) are mutually exclusive; as a robustness concession to clients that fill every schema property, a call providing both `content` and `body` with identical text succeeds (writing `content`, with a `warning` in the result), while diverging text is rejected.
 
-`upsert_session_note` must preserve the provided markdown body as-is, except for optional trailing `## Manual Notes` preservation when requested. It must not inject an implicit title or heading.
+Session capture uses an explicit path and full `upsert_note` for creation, then
+`edit_note` with the current hash for targeted updates. No heading has special
+preservation semantics. There is no migration of stored Markdown.
 
 Resources must preserve:
 
@@ -340,7 +346,7 @@ become reachable at once:
   reader to ignore `missingBackends`.
 - **`foldersTruncated`** — a mount that could not enumerate every subfolder says so. A
   mount whose folders are real directories never sets it.
-- **`exhaustive` (grep) and `exhausted` (recall) are different facts** and must not be
+- **`exhaustive` (enumeration) and `exhausted` (recall) are different facts** and must not be
   unified. `exhaustive: false` means the search did not look everywhere, so an empty result
   is not proof of absence. `exhausted: false` means the search looked everywhere and there
   are more results than `limit` asked for.

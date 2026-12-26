@@ -312,8 +312,8 @@ async fn shared_reader_can_read_but_cannot_mutate_or_upload() {
         ),
         ("request_vault_upload", json!({"path":"Shared/image.png"})),
         (
-            "upsert_session_note",
-            json!({"folder":"Shared","topic":"denied","content":"must not be written"}),
+            "upsert_note",
+            json!({"mountId":"shared","path":"Sessions/Denied.md","content":"must not be written"}),
         ),
     ] {
         denied(&tool(&laura, name, args).await);
@@ -889,4 +889,84 @@ async fn live_reload_preserves_sessions_and_updates_grants_without_restarting() 
         .as_str()
         .unwrap()
         .contains("privatelauraword"));
+}
+
+#[tokio::test]
+async fn live_continuations_are_bound_to_identity_and_current_grants() {
+    let f = Fixture::new(Role::Reader).await;
+    let laura = f.as_laura();
+    let paul = f.as_paul();
+    let store = f.state.control.as_ref().unwrap();
+    let first = tool(&laura, "find_files", json!({"query":".md","limit":1})).await;
+    let cursor = structured(&first)["nextCursor"]
+        .as_str()
+        .expect("next page");
+    let args = json!({"query":".md","cursor":cursor});
+    let next = tool(&laura, "find_files", args.clone()).await;
+    assert!(!structured(&next)["matches"].as_array().unwrap().is_empty());
+    assert!(!next.to_string().contains("PaulSecret"));
+    denied(&tool(&paul, "find_files", args.clone()).await);
+    let shadow = tool(&paul, "find_files", json!({"query":"Shadow"})).await;
+    assert_eq!(structured(&shadow)["count"], 0);
+    if laura.rg_available {
+        let grep = tool(
+            &laura,
+            "grep_search",
+            json!({"query":".+","regex":true,"glob":"Shared/*.md","limit":1}),
+        )
+        .await;
+        let token = structured(&grep)["nextCursor"].as_str().unwrap();
+        let same = json!({"query":".+","regex":true,"glob":"Shared/*.md","cursor":token});
+        denied(&tool(&paul, "grep_search", same.clone()).await);
+        store
+            .grant("laura", "shared", Role::Editor, &["shared".into()])
+            .unwrap();
+        denied(&tool(&laura, "grep_search", same).await);
+    }
+    store.revoke("laura", "shared").unwrap();
+    denied(&tool(&laura, "find_files", args.clone()).await);
+    store.rotate_password("laura").unwrap();
+    denied(&tool(&laura, "find_files", args).await);
+}
+
+#[tokio::test]
+async fn capture_uses_explicit_path_then_a_guarded_edit_and_readback() {
+    let f = Fixture::new(Role::Editor).await;
+    let state = f.as_laura();
+    let path = "Shared/_Agent/Sessions/Project/2026-11-22 - review.md";
+    let content =
+        "# Review\n\n## Work\n\nDraft\n\n## Manual Notes\n\nHuman addition\n\n## Later\n\nMore\n";
+    let create =
+        json!({"mountId":"shared","path":path.strip_prefix("Shared/").unwrap(),"content":content});
+    let saved = tool(&state, "upsert_note", create).await;
+    let hash = &structured(&saved)["newHash"];
+    assert_eq!(structured(&saved)["path"], path);
+    let read = json!({"path":path});
+    let before = tool(&state, "read_file", read.clone()).await;
+    assert_eq!(structured(&before)["text"], content);
+    denied(
+        &tool(
+            &state,
+            "upsert_note",
+            json!({"path":path,"content":"other","unknownOption":true}),
+        )
+        .await,
+    );
+    let mut changes = json!({"path":path,"expectedHash":hash,"edits":[{"old":"Draft","new":"Reviewed"}],"dryRun":true});
+    let preview = tool(&state, "edit_note", changes.clone()).await;
+    let unchanged = tool(&state, "read_file", read.clone()).await;
+    assert_eq!(structured(&unchanged)["hash"], *hash);
+    changes["dryRun"] = json!(false);
+    let updated = tool(&state, "edit_note", changes.clone()).await;
+    assert_eq!(
+        structured(&preview)["newHash"],
+        structured(&updated)["newHash"]
+    );
+    denied(&tool(&state, "edit_note", changes).await);
+    let after = tool(&state, "read_file", read).await;
+    assert_eq!(
+        structured(&after)["text"],
+        content.replace("Draft", "Reviewed")
+    );
+    assert_eq!(structured(&after)["hash"], structured(&updated)["newHash"]);
 }

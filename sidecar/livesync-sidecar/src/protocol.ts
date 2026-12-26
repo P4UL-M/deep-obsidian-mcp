@@ -353,6 +353,7 @@ export type ManifestEntry = {
 /* -------------------------------------------------------------------------- */
 
 export type ManifestParams = {
+    maxPathBytes?: number;
     /**
      * Must be `true` or omitted. The manifest is metadata-only by construction;
      * `false` is rejected rather than silently ignored.
@@ -382,7 +383,7 @@ export type ManifestResult = {
 /* read / stat                                                                 */
 /* -------------------------------------------------------------------------- */
 
-export type ReadParams = { path: string };
+export type ReadParams = { path: string; maxBytes?: number };
 
 type ReadCommon = {
     path: string;

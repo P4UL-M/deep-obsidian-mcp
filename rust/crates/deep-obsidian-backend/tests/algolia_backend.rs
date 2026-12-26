@@ -860,11 +860,24 @@ async fn a_repeated_listing_is_served_from_cache_until_a_write_moves_the_generat
         "an unchanged generation must not cost a second whole-corpus browse"
     );
 
+    // A live page also seeks in the validated catalog.
+    let range = deep_obsidian_backend::scan::Range {
+        key: "Alpha.md",
+        inclusive: false,
+        grep: None,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+    };
+    assert!(backend.seek(range).await.unwrap().paths.is_empty());
+    assert_eq!(mock.browse_count(), after_first);
+
     // A write invalidates it, with no wait.
     write(&backend, "Beta.md", "# Beta\n\nbody\n", BaseVersion::Absent)
         .await
         .expect("create the second note");
     let third = markdown_files(&backend).await;
+    let warmed = mock.browse_count();
+    assert_eq!(backend.seek(range).await.unwrap().paths, ["Beta.md"]);
+    assert_eq!(mock.browse_count(), warmed);
     assert_eq!(
         third,
         vec!["Alpha.md".to_string(), "Beta.md".to_string()],

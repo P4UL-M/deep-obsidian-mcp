@@ -4,6 +4,24 @@ All notable changes to deep-obsidian-mcp are documented here.
 
 ## Unreleased
 
+### Added
+
+- `find_files` and `grep_search` now enumerate past their previous caps with
+  `cursor` and `nextCursor` (#76). Live pages report effective limits,
+  continuation and coverage separately. Matching lines retain their context
+  and submatches. A changed note requires explicit recovery.
+
+### Breaking changes
+
+- Removed `upsert_session_note` and `preserveManualNotes`. Create sessions with
+  `upsert_note` at an explicit path and update them with `edit_note`.
+  Full replacements reject unknown arguments. All headings are ordinary
+  Markdown. Existing notes are untouched. Refresh installed skills and
+  rediscover the tool catalog when upgrading.
+- Enumeration now always returns `exhaustive` and `truncated`. Search results
+  follow mount and path order. Algolia grep checks current notes selected
+  by its bounded chunk prefilter.
+
 ### Fixed
 
 - Binary uploads in both classic and multiuser HTTP use the same fixed

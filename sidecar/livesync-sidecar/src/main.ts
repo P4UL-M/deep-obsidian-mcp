@@ -270,13 +270,15 @@ async function handleManifest(params: unknown): Promise<ManifestResult> {
         );
     }
     const cursor = optionalCursor(object["cursor"], "cursor");
-    return await state.vault.manifest(cursor, pageLimit(object["limit"]));
+    const maxPathBytes = optionalTimestamp(object["maxPathBytes"], "maxPathBytes");
+    return await state.vault.manifest(cursor, pageLimit(object["limit"]), maxPathBytes);
 }
 
 async function handleRead(params: unknown): Promise<ReadResult> {
     const object = asObject(params, Methods.read);
     const path = requireString(object["path"], "path") as ReadParams["path"];
-    return await state.vault.read(path);
+    const limit = optionalTimestamp(object["maxBytes"], "maxBytes");
+    return await state.vault.read(path, limit);
 }
 
 async function handleStat(params: unknown): Promise<StatResult> {

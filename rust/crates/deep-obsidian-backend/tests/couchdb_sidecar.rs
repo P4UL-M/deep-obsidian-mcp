@@ -2555,7 +2555,10 @@ async fn writable_mount_recovers_after_a_failed_open_and_successful_probe() {
     })
     .await;
     assert!(recovered.starts > 1);
-    assert!(couch.writes().is_empty(), "startup must never mutate CouchDB");
+    assert!(
+        couch.writes().is_empty(),
+        "startup must never mutate CouchDB"
+    );
 
     let path = "Recovery.md";
     let content = "write after automatic recovery\n";
@@ -3560,6 +3563,24 @@ async fn an_external_write_invalidates_the_manifest_cache_through_the_change_fee
     // must NOT survive the push below.
     let before = listed_paths(&backend).await;
     assert!(!before.iter().any(|path| path == "Elsewhere.md"));
+
+    let requests = supervisor.request_count();
+    let range = deep_obsidian_backend::scan::Range {
+        key: &before[0],
+        inclusive: false,
+        grep: None,
+        deadline: std::time::Instant::now() + Duration::from_secs(30),
+    };
+    let rest = backend
+        .seek(range)
+        .await
+        .expect("seek in a validated manifest");
+    assert_eq!(rest.paths, before[1..]);
+    assert_eq!(
+        supervisor.request_count(),
+        requests,
+        "a warm seek must avoid a manifest walk"
+    );
 
     couch.push_note("Elsewhere.md", "# Elsewhere\n\nwritten by another client\n");
 

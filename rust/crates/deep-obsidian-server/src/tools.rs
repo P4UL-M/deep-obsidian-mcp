@@ -1,3 +1,5 @@
+mod pagination;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -9,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use deep_obsidian_backend::{
     BackendKind, BackendRequest, BackendResponse, BaseVersion, Capability, GrepContextLine,
-    GrepMatch, MutationRequest, MutationResponse, RecallRequest, VaultChildEntry, VaultEntryKind,
+    GrepMatch, MutationRequest, MutationResponse, VaultChildEntry, VaultEntryKind,
     RIPGREP_UNAVAILABLE_MESSAGE,
 };
 use deep_obsidian_core::diff::{line_delta, unified_line_diff};
@@ -65,11 +67,9 @@ the listing by passing a deeper 'path', or use find_files, which walks every not
 /// treats an empty result as proof of absence. On a mount where that is not true, saying
 /// so is the entire point: this names the mechanism, says what the number next to it
 /// means, and points at the tool that IS complete for this mount.
-const NON_EXHAUSTIVE_GREP_NOTE: &str = "this line search was NOT exhaustive: the mount serving it \
-has no local files to scan, so it ran a lexical prefilter over its index and then applied your \
-pattern to the candidates that came back ('candidateCount'). A match in a chunk the index ranked \
-below the candidate cap is not reported, so an empty or short result is NOT proof of absence. Use \
-hybrid_search for ranked recall over this mount, or find_files to enumerate its notes.";
+const NON_EXHAUSTIVE_GREP_NOTE: &str = "At least one mount limits line search to notes selected by a lexical prefilter. \
+candidateCount reports candidate chunks for mounts reached so far. A short result is NOT proof of absence. \
+Use hybrid_search for ranked recall or find_files to enumerate paths.";
 
 #[derive(Debug, Clone)]
 struct KnowledgeNote {
@@ -756,68 +756,6 @@ fn knowledge_note_value(note: KnowledgeNote) -> Value {
     })
 }
 
-fn slugify_topic(topic: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in topic.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if ch.is_whitespace() || ch == '-' {
-            if !last_dash && !out.is_empty() {
-                out.push('-');
-                last_dash = true;
-            }
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-fn session_note_path(topic: &str, folder: &str) -> String {
-    let safe_folder = folder.trim().trim_matches('/').to_string();
-    let folder = if safe_folder.is_empty() {
-        "Knowledge Capture".to_string()
-    } else {
-        safe_folder
-    };
-    format!("{}/Session - {}.md", folder, slugify_topic(topic))
-}
-
-fn extract_manual_notes(content: &str) -> Option<String> {
-    let marker = "\n## Manual Notes\n";
-    content
-        .find(marker)
-        .map(|index| content[index + 1..].trim_end().to_string())
-}
-
-fn merge_with_manual_notes(
-    new_content: &str,
-    existing_content: &str,
-    preserve_manual_notes: bool,
-) -> String {
-    let normalized = format!("{}\n", new_content.trim_end());
-    if !preserve_manual_notes {
-        return normalized;
-    }
-    match extract_manual_notes(existing_content) {
-        Some(manual_notes) if !normalized.contains("\n## Manual Notes\n") => {
-            format!("{}\n{}\n", normalized, manual_notes)
-        }
-        _ => normalized,
-    }
-}
-
-fn finalize_session_note_content(
-    content: &str,
-    existing_content: Option<&str>,
-    preserve_manual_notes: bool,
-) -> String {
-    match existing_content {
-        Some(existing) => merge_with_manual_notes(content, existing, preserve_manual_notes),
-        None => format!("{}\n", content.trim_end()),
-    }
-}
-
 fn finalize_written_content(content: &str) -> String {
     format!("{}\n", content.trim_end())
 }
@@ -1222,6 +1160,83 @@ impl CapabilitySet {
     }
 }
 
+fn upsert_note_schema() -> Value {
+    object_schema_with_extra(
+        vec![
+            (
+                "path",
+                json!({"type":"string","description":"Vault-relative markdown path to create or update."}),
+            ),
+            (
+                "content",
+                json!({"type":"string","description":"Full markdown content to store exactly as provided. Mutually exclusive with body, title, and frontmatter — do not send both content and body."}),
+            ),
+            (
+                "body",
+                json!({"type":"string","description":"Markdown body for compose mode, combined with optional title/frontmatter. Mutually exclusive with content — set body or content, never both."}),
+            ),
+            (
+                "title",
+                json!({"type":"string","description":"Optional explicit H1 title to prepend in compose (body) mode. Do not combine with content."}),
+            ),
+            (
+                "frontmatter",
+                json!({"type":"object","description":"Optional frontmatter object serialized in compose (body) mode. Do not combine with content."}),
+            ),
+            (
+                "dryRun",
+                json!({"type":"boolean","default":false,"description":"Preview the write without changing the vault."}),
+            ),
+            (
+                "expectedHash",
+                json!({"type":"string","description":"Optional hash of the current note content. If it does not match, no write occurs."}),
+            ),
+            ("verbosity", verbosity_property()),
+        ],
+        vec!["path"],
+        // Encode the content XOR body/title/frontmatter contract for
+        // clients that validate: exactly one branch must match, and
+        // each branch explicitly excludes the other mode's fields.
+        vec![
+            ("additionalProperties", json!(false)),
+            (
+                "oneOf",
+                json!([
+                    {
+                        "required": ["content"],
+                        "not": {"anyOf": [
+                            {"required": ["body"]},
+                            {"required": ["title"]},
+                            {"required": ["frontmatter"]}
+                        ]}
+                    },
+                    {
+                        "required": ["body"],
+                        "not": {"required": ["content"]}
+                    }
+                ]),
+            ),
+        ],
+    )
+}
+
+/// Refuse unknown controls before a full replacement. Conditional properties
+/// are available only in the same contexts as in tools/list.
+fn validate_upsert_arguments(state: &AppState, arguments: &Value) -> Result<(), String> {
+    let schema = upsert_note_schema();
+    let properties = &schema["properties"];
+    for key in arguments.as_object().ok_or("expected an object")?.keys() {
+        if properties.get(key).is_some()
+            || (key == "mountId" && state.access.is_some())
+            || (key == "resolveDivergence" && CapabilitySet::of(&state.router).version_history)
+        {
+            continue;
+        }
+        return Err(format!("unknown argument for upsert_note: {key}"));
+    }
+    Ok(())
+}
+
 fn tool_definitions(
     rg_available: bool,
     multi_mount: bool,
@@ -1269,62 +1284,11 @@ fn tool_definitions(
             input_schema: object_schema(vec![], vec![]),
         },
         ToolDefinition {
-            name: "upsert_session_note".to_string(),
-            description: "Create or update a session note inside the vault using either an explicit note path or a topic-derived filename, with optional manual-notes preservation.".to_string(),
-            annotations: Some(tool_annotations(false, Some(false), Some(true))),
-            execution: Some(json!({"taskSupport":"forbidden"})),
-            input_schema: object_schema(
-                vec![
-                    ("path", json!({"type":"string","description":"Optional vault-relative markdown path to update explicitly. When provided, it takes precedence over topic/folder routing."})),
-                    ("topic", json!({"type":"string","description":"Session topic used to derive the session note filename when no explicit path is provided."})),
-                    ("folder", json!({"type":"string","description":"Target folder inside the vault when no explicit path is provided."})),
-                    ("content", json!({"type":"string","description":"Full markdown body to store in the session note."})),
-                    ("preserveManualNotes", json!({"type":"boolean","default":true})),
-                    ("dryRun", json!({"type":"boolean","default":false,"description":"Preview the write without changing the vault."})),
-                    ("expectedHash", json!({"type":"string","description":"Optional hash of the current file content. If it does not match, no write occurs."})),
-                    ("verbosity", verbosity_property()),
-                ],
-                vec!["content"],
-            ),
-        },
-        ToolDefinition {
             name: "upsert_note".to_string(),
             description: "Create or update a markdown note. Provide EITHER content (full markdown stored exactly as given) OR the compose fields body + optional title/frontmatter — never both. This tool does not inject implicit headings.".to_string(),
             annotations: Some(tool_annotations(false, Some(false), Some(true))),
             execution: Some(json!({"taskSupport":"forbidden"})),
-            input_schema: object_schema_with_extra(
-                vec![
-                    ("path", json!({"type":"string","description":"Vault-relative markdown path to create or update."})),
-                    ("content", json!({"type":"string","description":"Full markdown content to store exactly as provided. Mutually exclusive with body, title, and frontmatter — do not send both content and body."})),
-                    ("body", json!({"type":"string","description":"Markdown body for compose mode, combined with optional title/frontmatter. Mutually exclusive with content — set body or content, never both."})),
-                    ("title", json!({"type":"string","description":"Optional explicit H1 title to prepend in compose (body) mode. Do not combine with content."})),
-                    ("frontmatter", json!({"type":"object","description":"Optional frontmatter object serialized in compose (body) mode. Do not combine with content."})),
-                    ("preserveManualNotes", json!({"type":"boolean","default":false})),
-                    ("dryRun", json!({"type":"boolean","default":false,"description":"Preview the write without changing the vault."})),
-                    ("expectedHash", json!({"type":"string","description":"Optional hash of the current note content. If it does not match, no write occurs."})),
-                ],
-                vec!["path"],
-                // Encode the content XOR body/title/frontmatter contract for
-                // clients that validate: exactly one branch must match, and
-                // each branch explicitly excludes the other mode's fields.
-                vec![(
-                    "oneOf",
-                    json!([
-                        {
-                            "required": ["content"],
-                            "not": {"anyOf": [
-                                {"required": ["body"]},
-                                {"required": ["title"]},
-                                {"required": ["frontmatter"]}
-                            ]}
-                        },
-                        {
-                            "required": ["body"],
-                            "not": {"required": ["content"]}
-                        }
-                    ]),
-                )],
-            ),
+            input_schema: upsert_note_schema(),
         },
         ToolDefinition {
             name: "edit_note".to_string(),
@@ -1447,13 +1411,14 @@ fn tool_definitions(
         },
         ToolDefinition {
             name: "find_files".to_string(),
-            description: "Find markdown files by classic substring or regex path search.".to_string(),
+            description: "Find Markdown paths in live mount and path order. Follow nextCursor even on empty pages until truncated is false. Check exhaustive for partial coverage.".to_string(),
             annotations: Some(tool_annotations(true, None, None)),
             execution: Some(json!({"taskSupport":"forbidden"})),
             input_schema: object_schema(
                 vec![
                     ("query", json!({"type":"string","description":"Substring or regex to match against vault-relative file paths."})),
                     ("mode", json!({"type":"string","enum":["substring","regex"],"default":"substring"})),
+                    ("cursor", json!({"type":"string","description":"Opaque nextCursor from this search. Repeat filters and projection. Only limit may change."})),
                     ("limit", json!({"type":"integer","exclusiveMinimum":0,"maximum":200,"default":20})),
                 ],
                 vec!["query"],
@@ -1461,7 +1426,7 @@ fn tool_definitions(
         },
         ToolDefinition {
             name: "grep_search".to_string(),
-            description: "Search note contents using ripgrep. Supports fixed string or regex mode.".to_string(),
+            description: "Search live note text by matching line. Follow nextCursor even on empty pages. Check exhaustive for partial coverage. Retry note_changed with onNoteChanged.".to_string(),
             annotations: Some(tool_annotations(true, None, None)),
             execution: Some(json!({"taskSupport":"forbidden"})),
             input_schema: object_schema(
@@ -1471,6 +1436,8 @@ fn tool_definitions(
                     ("caseSensitive", json!({"type":"boolean","default":false})),
                     ("glob", json!({"type":"string","description":"Optional rg glob, for example 'Agent Studio/*.md'."})),
                     ("contextLines", json!({"type":"integer","minimum":0,"maximum":20,"default":0})),
+                    ("cursor", json!({"type":"string","description":"Opaque nextCursor from this search. Repeat filters and projection. Only limit may change."})),
+                    ("onNoteChanged", json!({"type":"string","enum":["restart","skip"],"description":"With the same cursor after note_changed, restart just that note or explicitly skip it. Skipping makes coverage partial."})),
                     ("limit", json!({"type":"integer","exclusiveMinimum":0,"maximum":500,"default":50})),
                     ("includeText", json!({"type":"boolean","default":true})),
                     ("maxTextChars", json!({"type":"integer","minimum":0,"default":DEFAULT_MAX_TEXT_CHARS})),
@@ -1845,9 +1812,6 @@ async fn native_load_knowledge_payload(
 /// Emitted only when the deepening loop stopped on the candidate budget with the frontier
 /// still open. Without it, the payload would be indistinguishable from a search that
 /// searched everything worth searching.
-/// Why a federated `find_files` payload carries `truncated: true`.
-const FEDERATED_FIND_FILES_TRUNCATION_NOTE: &str = "this vault has several mounts and their notes were merged in logical-path order before the limit was applied, so these are the alphabetically first matches across the whole vault and a mount whose paths sort later may be absent entirely. Raise 'limit', or narrow 'query'.";
-
 const FEDERATION_BUDGET_NOTE: &str = "the federated candidate budget was reached before \
 the ranking stabilized, so a better hit may exist on a mount that was not read further. \
 Lower 'limit', or scope the search to one mount to search it exhaustively.";
@@ -1886,7 +1850,7 @@ enum FederatedRecallKind {
         runtime: Arc<RuntimeState>,
         queried: bool,
     },
-    /// The mount's backend, through [`RecallRequest::Search`], page by page. This is the
+    /// The mount's backend, through [`deep_obsidian_backend::RecallRequest::Search`], page by page. This is the
     /// arm the deepening loop exists for.
     Native {
         backend: Arc<dyn deep_obsidian_backend::VaultBackend>,
@@ -3283,42 +3247,6 @@ fn outline_payload(path: &str, content: &str, options: TextPayloadOptions) -> Va
     })
 }
 
-/// Match `query` against a note-path list already fetched from the backend.
-fn live_find_file_matches(
-    files: Vec<String>,
-    query: &str,
-    mode: &str,
-    limit: usize,
-) -> Result<Vec<index_search::FilePathMatch>, String> {
-    let limit = limit.max(1);
-    if mode == "regex" {
-        let matcher = RegexBuilder::new(query)
-            .case_insensitive(true)
-            .build()
-            .map_err(|error| error.to_string())?;
-        return Ok(files
-            .into_iter()
-            .filter(|file_path| matcher.is_match(file_path))
-            .take(limit)
-            .map(|file_path| index_search::FilePathMatch {
-                path: file_path,
-                matched_on: "regex".to_string(),
-            })
-            .collect());
-    }
-
-    let lowered = query.to_lowercase();
-    Ok(files
-        .into_iter()
-        .filter(|file_path| file_path.to_lowercase().contains(&lowered))
-        .take(limit)
-        .map(|file_path| index_search::FilePathMatch {
-            path: file_path,
-            matched_on: "substring".to_string(),
-        })
-        .collect())
-}
-
 /// Issue a backend request, rendering any failure as the tool layer's `String` error.
 ///
 /// The rendering is [`BackendError`](deep_obsidian_backend::BackendError)'s `Display`,
@@ -3483,7 +3411,7 @@ impl ScopedIndex {
 enum RecallTarget {
     /// The server's own SQLite index for that mount.
     Local(ScopedIndex),
-    /// The mount's backend, through [`RecallRequest::Search`].
+    /// The mount's backend, through [`deep_obsidian_backend::RecallRequest::Search`].
     Native(NativeRecallMount),
     /// EVERY mount, fused. The answer to an unscoped recall on a multi-mount vault; see
     /// [`crate::federation`].
@@ -4573,129 +4501,7 @@ async fn call_tool_inner(
                 Value::Object(result),
             ))
         }
-        // Federated on a multi-mount vault, and the router does all of it: `walk_markdown`
-        // now concatenates every mount's notes in the logical namespace, so the match and the
-        // truncation below run over the whole vault exactly as they run over one.
-        //
-        // This tool is an ENUMERATION filtered by a path match, not a ranking — the matcher
-        // is a substring or regex test and the results are the first `limit` in walk order —
-        // which is why it federates while `recommend_folder` still refuses. See
-        // `require_single_mount`.
-        "find_files" => {
-            let query = string_arg(arguments, "query")?;
-            let mode = optional_enum_string_arg(arguments, "mode", &["substring", "regex"])?
-                .unwrap_or_else(|| "substring".to_string());
-            let limit = clamped_usize_arg(arguments, "limit", 20, 1, 200);
-            let files = backend_call(state, BackendRequest::walk_markdown())
-                .await?
-                .into_markdown_files()
-                .map_err(|error| error.to_string())?;
-            let found = live_find_file_matches(files, &query, &mode, limit)?;
-            let truncated = found.len() >= limit;
-            let matches = found.iter().map(file_path_match_json).collect::<Vec<_>>();
-            let mut result = Map::from_iter([
-                ("query".to_string(), json!(query)),
-                ("mode".to_string(), json!(mode)),
-                ("count".to_string(), json!(matches.len())),
-                ("matches".to_string(), json!(matches)),
-            ]);
-            // Truncation honesty, and MULTI-MOUNT ONLY so the frozen single-mount goldens are
-            // untouched. It matters more here than on one vault: the merged walk is ordered by
-            // logical path, so a full result set is the alphabetically first `limit` matches
-            // and a whole mount's notes can sit entirely past the cut. On a single vault the
-            // same truncation has always been silent, and that shape is frozen.
-            if truncated && state.router.is_multi_mount() {
-                result.insert("truncated".to_string(), json!(true));
-                result.insert(
-                    "truncationNote".to_string(),
-                    json!(FEDERATED_FIND_FILES_TRUNCATION_NOTE),
-                );
-            }
-            Ok(json_text_result(Value::Object(result)))
-        }
-        "grep_search" => {
-            if !state.rg_available {
-                return Err(RIPGREP_UNAVAILABLE_MESSAGE.to_string());
-            }
-            let query = string_arg(arguments, "query")?;
-            validate_format_arg(arguments)?;
-            let regex_mode = bool_arg(arguments, "regex", false);
-            let case_sensitive = bool_arg(arguments, "caseSensitive", false);
-            let glob = optional_string_arg(arguments, "glob");
-            let context_lines = clamped_usize_arg(arguments, "contextLines", 0, 0, 20);
-            let limit = clamped_usize_arg(arguments, "limit", 50, 1, 500);
-            let text_options = TextPayloadOptions::from_arguments(arguments, true);
-            let outcome = backend_call(
-                state,
-                BackendRequest::Recall(RecallRequest::Grep {
-                    query: query.clone(),
-                    regex: regex_mode,
-                    case_sensitive,
-                    glob: glob.clone(),
-                    context_lines,
-                    limit,
-                }),
-            )
-            .await?
-            .into_grep_outcome()
-            .map_err(|error| error.to_string())?;
-            let matches = outcome
-                .matches
-                .iter()
-                .map(|item| grep_match_json(item, text_options))
-                .collect::<Vec<_>>();
-            let mut result = Map::from_iter([
-                ("query".to_string(), json!(query)),
-                ("regex".to_string(), json!(regex_mode)),
-                ("caseSensitive".to_string(), json!(case_sensitive)),
-                ("glob".to_string(), json!(glob)),
-                ("contextLines".to_string(), json!(context_lines)),
-                ("count".to_string(), json!(matches.len())),
-                ("matches".to_string(), json!(matches)),
-            ]);
-            // Emitted ONLY when the search was NOT exhaustive.
-            //
-            // The asymmetry is the point. `grep_search` has always meant ripgrep, which
-            // reads every file, so an absent `exhaustive` key keeps meaning exactly what
-            // it has always meant and every existing assertion and golden is untouched.
-            // A backend that cannot read every file says so explicitly, and says how many
-            // candidates it did examine — the number that tells a caller whether raising
-            // the bound would help.
-            if !outcome.exhausted {
-                result.insert("exhaustive".to_string(), json!(false));
-                if let Some(candidate_count) = outcome.candidate_count {
-                    result.insert("candidateCount".to_string(), json!(candidate_count));
-                }
-                result.insert(
-                    "exhaustiveNote".to_string(),
-                    json!(NON_EXHAUSTIVE_GREP_NOTE),
-                );
-            }
-            // A federated grep that lost a mount says WHICH one, and marks itself degraded.
-            //
-            // `exhaustive: false` above already fired, but on its own it cannot distinguish
-            // "a backend caps its candidate set" from "part of your vault is offline", and
-            // those have different remedies. Emitted only when non-empty, so a single-mount
-            // grep and any successfully routed one are byte-identical to before.
-            if !outcome.missing_mounts.is_empty() {
-                result.insert("degraded".to_string(), json!(true));
-                result.insert(
-                    "missingBackends".to_string(),
-                    json!(outcome.missing_mounts.clone()),
-                );
-                result.insert(
-                    "degradationReason".to_string(),
-                    json!(format!(
-                        "these vault mounts could not be searched, so matches inside them are                          missing from this answer rather than absent from the vault: {}",
-                        outcome.missing_mounts.join(", ")
-                    )),
-                );
-            }
-            Ok(json_text_result_from_arguments(
-                arguments,
-                Value::Object(result),
-            ))
-        }
+        "find_files" | "grep_search" => pagination::call(state, name, arguments).await,
         "note_outline" => {
             let path = string_arg(arguments, "path")?;
             validate_format_arg(arguments)?;
@@ -5657,6 +5463,8 @@ async fn call_tool_inner(
             })))
         }
         "upsert_note" => {
+            validate_upsert_arguments(state, arguments)?;
+            let verbosity = write_verbosity(arguments)?;
             let path = string_arg(arguments, "path")?;
             if !path.to_lowercase().ends_with(".md") {
                 return Err("upsert_note requires a vault-relative .md path.".to_string());
@@ -5664,7 +5472,6 @@ async fn call_tool_inner(
             let dry_run = bool_arg(arguments, "dryRun", false);
             let expected_hash = expected_hash_arg(arguments);
             let (content, compose_warning) = compose_explicit_note_content(arguments)?;
-            let preserve_manual_notes = bool_arg(arguments, "preserveManualNotes", false);
             // A read failure still means "no existing note" here, exactly as before,
             // so a first write creates. What is new is that the read also yields the
             // precondition the write will carry; see `backend_read_note_for_write`.
@@ -5675,10 +5482,7 @@ async fn call_tool_inner(
                 .as_deref()
                 .map(|existing| content_hash(existing.as_bytes()));
             validate_expected_hash(expected_hash.as_deref(), previous_hash.as_deref(), &path)?;
-            let final_content = existing
-                .as_deref()
-                .map(|existing| merge_with_manual_notes(&content, existing, preserve_manual_notes))
-                .unwrap_or_else(|| finalize_written_content(&content));
+            let final_content = finalize_written_content(&content);
             let new_hash = content_hash(final_content.as_bytes());
             let created = existing.is_none();
             // A CLAIM about the content, forwarded verbatim: the caller is stating that
@@ -5713,12 +5517,7 @@ async fn call_tool_inner(
                 "previousHash": previous_hash,
                 "newHash": new_hash
             });
-            insert_write_delta(
-                &mut payload,
-                write_verbosity(arguments)?,
-                existing.as_deref(),
-                &final_content,
-            );
+            insert_write_delta(&mut payload, verbosity, existing.as_deref(), &final_content);
             if let Some(warning) = compose_warning {
                 payload["warning"] = json!(warning);
             }
@@ -5860,75 +5659,6 @@ async fn call_tool_inner(
             });
             Ok(json_text_result(payload))
         }
-        "upsert_session_note" => {
-            let explicit_path = optional_string_arg(arguments, "path");
-            let topic = optional_string_arg(arguments, "topic");
-            let folder = optional_string_arg(arguments, "folder");
-            let content = string_arg(arguments, "content")?;
-            let preserve_manual_notes = bool_arg(arguments, "preserveManualNotes", true);
-            let dry_run = bool_arg(arguments, "dryRun", false);
-            let expected_hash = expected_hash_arg(arguments);
-            if explicit_path.is_none() && (topic.is_none() || folder.is_none()) {
-                return Err("upsert_session_note requires either an explicit path or both topic and folder.".to_string());
-            }
-            if let Some(path) = &explicit_path {
-                if !path.to_lowercase().ends_with(".md") {
-                    return Err(
-                        "Explicit session note path must be a vault-relative .md file.".to_string(),
-                    );
-                }
-            }
-            let target_path = explicit_path.clone().unwrap_or_else(|| {
-                session_note_path(
-                    topic.as_deref().unwrap_or("session"),
-                    folder.as_deref().unwrap_or("Knowledge Capture"),
-                )
-            });
-            let mutation_guard = lock_note_mutation(state, &target_path).await?;
-            let prior = backend_read_note_for_write(state, &target_path).await;
-            let existing = prior.existing;
-            let previous_hash = existing
-                .as_deref()
-                .map(|existing| content_hash(existing.as_bytes()));
-            validate_expected_hash(
-                expected_hash.as_deref(),
-                previous_hash.as_deref(),
-                &target_path,
-            )?;
-            let final_content =
-                finalize_session_note_content(&content, existing.as_deref(), preserve_manual_notes);
-            let new_hash = content_hash(final_content.as_bytes());
-            let created = existing.is_none();
-            if !dry_run {
-                write_under_lock(
-                    state,
-                    mutation_guard,
-                    BackendRequest::write_text_guarded(
-                        &target_path,
-                        &final_content,
-                        prior.base_version,
-                    ),
-                )
-                .await?;
-            }
-            let mut payload = json!({
-                "action": if existing.is_some() { "updated" } else { "created" },
-                "path": target_path,
-                "resourceUri": note_uri(&target_path),
-                "wikiLink": format!("[[{}]]", strip_md_extension(explicit_path.as_deref().unwrap_or(&session_note_path(topic.as_deref().unwrap_or("session"), folder.as_deref().unwrap_or("Knowledge Capture"))))),
-                "created": created,
-                "dryRun": dry_run,
-                "previousHash": previous_hash,
-                "newHash": new_hash
-            });
-            insert_write_delta(
-                &mut payload,
-                write_verbosity(arguments)?,
-                existing.as_deref(),
-                &final_content,
-            );
-            Ok(json_text_result(payload))
-        }
         _ => Err(format!("unknown tool: {}", name)),
     }
 }
@@ -5937,9 +5667,8 @@ async fn call_tool_inner(
 mod tests {
     use super::{
         bounded_conflict_detail, call_tool, clamped_usize_arg, compose_explicit_note_content,
-        content_hash, edit_conflict_message, finalize_session_note_content,
-        json_text_result_from_arguments, merge_with_manual_notes, optional_enum_string_arg,
-        outline_payload, string_arg, TextPayloadOptions,
+        content_hash, edit_conflict_message, json_text_result_from_arguments,
+        optional_enum_string_arg, outline_payload, string_arg, TextPayloadOptions,
     };
     use crate::mcp::AppState;
     use crate::runtime::MountRuntimes;
@@ -6654,34 +6383,6 @@ mod tests {
     }
 
     #[test]
-    fn finalize_session_note_content_keeps_body_exact_without_inventing_title() {
-        let content = "Date: 2026-04-02\n\n## Context\n\nBody";
-        let actual = finalize_session_note_content(content, None, true);
-        assert_eq!(actual, "Date: 2026-04-02\n\n## Context\n\nBody\n");
-        assert!(!actual.starts_with("# "));
-    }
-
-    #[test]
-    fn finalize_session_note_content_preserves_manual_notes_without_adding_title() {
-        let existing = "# Existing Title\n\nOld body\n\n## Manual Notes\n\nKeep this";
-        let content = "Date: 2026-04-02\n\n## Context\n\nNew body";
-        let actual = finalize_session_note_content(content, Some(existing), true);
-        assert_eq!(
-            actual,
-            "Date: 2026-04-02\n\n## Context\n\nNew body\n\n## Manual Notes\n\nKeep this\n"
-        );
-        assert!(!actual.starts_with("# "));
-    }
-
-    #[test]
-    fn merge_with_manual_notes_keeps_existing_manual_section_once() {
-        let existing = "Old body\n\n## Manual Notes\n\nKeep this";
-        let content = "New body\n\n## Manual Notes\n\nAlready present";
-        let actual = merge_with_manual_notes(content, existing, true);
-        assert_eq!(actual, "New body\n\n## Manual Notes\n\nAlready present\n");
-    }
-
-    #[test]
     fn compose_explicit_note_content_supports_frontmatter_title_and_body() {
         let (content, warning) = compose_explicit_note_content(&json!({
             "path": "Blog/Test.md",
@@ -7302,6 +7003,7 @@ mod tests {
         let state = AppState {
             mutation_locks: crate::locks::MutationLockRegistry::shared(),
             live: std::sync::Arc::default(),
+            cursors: std::sync::Arc::default(),
             router: std::sync::Arc::new(deep_obsidian_backend::VaultRouter::single(
                 "vault",
                 backend.clone(),

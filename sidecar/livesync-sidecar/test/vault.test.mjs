@@ -57,6 +57,19 @@ test("manifest lists vault entries and excludes internal and plugin-settings doc
     });
 });
 
+test("manifest resumes at the successor when the cursor row was deleted", async () => {
+    await withSidecar({ vault: vault() }, async ({ sidecar, couch }) => {
+        const first = await sidecar.call("manifest", { metaOnly: true, limit: 2 });
+        assert.ok(first.nextCursor);
+        const previous = first.entries.at(-1).path;
+        assert.ok(couch.docs.delete(previous.toLowerCase()));
+        const rest = await sidecar.call("manifest", { metaOnly: true, cursor: first.nextCursor });
+        assert.equal(rest.exhausted, true);
+        const paths = [...first.entries, ...rest.entries].map((entry) => entry.path);
+        assert.deepEqual(paths.sort(), ALL_PATHS);
+    });
+});
+
 test("manifest paginates and the cursor is a resumable opaque token", async () => {
     await withSidecar({ vault: vault() }, async ({ sidecar }) => {
         const seen = [];
@@ -354,5 +367,17 @@ test("the sidecar never writes to the remote", async () => {
         await sidecar.call("unwatch", {});
         assert.deepEqual(couch.writes, [], "the sidecar attempted a write");
         assert.deepEqual(couch.unhandled, [], "the sidecar issued a request the mock does not model");
+    });
+});
+
+test("a bounded read refuses oversized stored text before returning the body", async () => {
+    await withSidecar({ vault: vault() }, async ({ sidecar }) => {
+        for (const path of ["Notes/Alpha.md", "Legacy.md"]) {
+            const response = await sidecar.send("read", { path, maxBytes: 1 });
+            assert.equal(response.error.data.kind, "invalid-params");
+            assert.match(JSON.stringify(response.error), /scan_capacity/);
+            const full = await sidecar.call("read", { path });
+            assert.ok(full.text.length > 1);
+        }
     });
 });
