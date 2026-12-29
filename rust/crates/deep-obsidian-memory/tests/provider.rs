@@ -491,3 +491,57 @@ async fn stale_bank_replay_is_blocked_locally_even_when_deletion_times_out() {
     assert!(after.facts.is_empty());
     assert!(after.partial);
 }
+
+#[tokio::test]
+async fn late_completion_and_an_extraction_error_cannot_override_the_local_decision() {
+    let old = Source {
+        source_id: source().source_id,
+        revision: "11111111111111111111111111111111".into(),
+    };
+    let old_id = "11111111-1111-1111-1111-111111111111";
+    let mut previous = receipt();
+    previous["operation_id"] = json!(old_id);
+    let status = |id: &str| {
+        Ok(json!({"operation_id":id, "status":"completed", "operation_type":"batch_retain"}))
+    };
+    let mut edited = hit();
+    edited["document_id"] = json!(old.revision);
+    let mut wrong = hit();
+    wrong["text"] = json!("Sunday was approved");
+    let provider = trial(vec![
+        Ok(previous),
+        Ok(receipt()),
+        status(OP),
+        status(old_id),
+        Ok(json!({"results":[edited,wrong,hit()]})),
+    ]);
+    let v = shared();
+    let proof = source();
+    for (revision, text) in [(&old, "Vendredi."), (&proof, "Reportons à lundi.")] {
+        provider
+            .retain(
+                &v,
+                &Segment {
+                    source: revision,
+                    speaker: "lead",
+                    text,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for revision in [&proof, &old] {
+        assert_eq!(
+            provider.outcome(&v, revision).await.unwrap(),
+            Outcome::Completed
+        );
+    }
+    let page = provider.recall(&v, &query(), 16).await.unwrap();
+    assert_eq!(page.facts.len(), 1);
+    assert_eq!(page.facts[0].sources, vec![proof]);
+    let log = provider.transport.requests.lock().unwrap();
+    assert_ne!(
+        log[0].2.as_ref().unwrap()["items"][0]["document_id"],
+        log[1].2.as_ref().unwrap()["items"][0]["document_id"]
+    );
+}
