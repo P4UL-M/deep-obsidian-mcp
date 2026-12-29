@@ -107,7 +107,34 @@ fn rebuild(db: &Ledger, b: &Binding, sources: &[Source]) -> Result<Vec<Fact>, Er
     Ok(facts)
 }
 
-fn replay() -> Result<(), Error> {
+// Fixed output from the literal extractor. Keep the provider disposable:
+// every replay reconstructs the facts from separately authorized revisions.
+struct Frozen(Vec<Fact>);
+
+impl deep_obsidian_memory::Access for Frozen {
+    fn readable(&self) -> Result<Vec<VaultId>, deep_obsidian_memory::Denied> {
+        Ok(vec![fixture().vault])
+    }
+}
+
+#[async_trait::async_trait]
+impl deep_obsidian_memory::FactProvider for Frozen {
+    async fn recall(
+        &self,
+        vault: &VaultId,
+        _: &deep_obsidian_memory::Query,
+        limit: usize,
+    ) -> Result<deep_obsidian_memory::Page, deep_obsidian_memory::Unavailable> {
+        assert_eq!(*vault, fixture().vault);
+        assert!(self.0.len() <= limit);
+        Ok(deep_obsidian_memory::Page {
+            facts: self.0.clone(),
+            partial: false,
+        })
+    }
+}
+
+async fn replay() -> Result<(), Error> {
     let client_dir = tempdir().map_err(|_| Error::Storage)?;
     let server_dir = tempdir().map_err(|_| Error::Storage)?;
     let binding = fixture();
@@ -154,17 +181,35 @@ fn replay() -> Result<(), Error> {
     let source = Connection::open(server_dir.path().join("memory.sqlite"))?;
     source.execute("VACUUM INTO ?", [path])?;
     let mut restored = Ledger::open(restore.path())?;
-    assert_eq!(rebuild(&restored, b, &receipts)?, facts);
+    let restored_facts = rebuild(&restored, b, &receipts)?;
+    assert_eq!(restored_facts, facts);
     assert!(restored.claim(&b.vault, b.actor, permit)?.is_none());
+    let fixture = Frozen(restored_facts);
+    let query = deep_obsidian_memory::Query {
+        query: "Release".into(),
+        project_id: None,
+        valid_at: 12,
+        known_at: facts[1].time.recorded_at,
+    };
+    let answer = deep_obsidian_memory::recall(&fixture, &fixture, None, &query, None, 1024)
+        .await
+        .map_err(|_| Error::Invalid)?;
+    let returned: Vec<_> = answer.facts.into_iter().map(|hit| hit.fact).collect();
+    assert_eq!(returned, facts);
+    restored.forget(&b.vault, "owner", &receipts[0], |v, actor| {
+        *v == b.vault && actor == "owner"
+    })?;
+    assert_eq!(rebuild(&restored, b, &receipts), Err(Error::Unavailable));
     Ok(())
 }
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     if std::env::args_os().skip(1).ne(["--synthetic"]) {
         eprintln!("Use --synthetic to run only the built-in release fixture.");
         return ExitCode::FAILURE;
     }
-    if replay().is_err() {
+    if replay().await.is_err() {
         eprintln!("Synthetic replay failed");
         return ExitCode::FAILURE;
     }
@@ -178,9 +223,9 @@ mod tests {
     const INTERRUPT: &str =
         r#"{"session_id":"fixture","turn_id":"turn-7","hook_event_name":"Interrupt"}"#;
 
-    #[test]
-    fn release_survives_restart_and_lost_ack() {
-        replay().unwrap();
+    #[tokio::test]
+    async fn release_survives_restart_and_lost_ack() {
+        replay().await.unwrap();
     }
 
     #[test]
