@@ -184,3 +184,153 @@ async fn migration_pointer_saves_one_search_and_preserves_the_explicit_read() {
         assert!(linked.bytes <= baseline.bytes);
     }
 }
+
+// One trusted test session. Record a receipt only from a completed note
+// request. Route an explicit follow-up through the same dispatcher, verifying
+// the returned revision and bytes even when local metadata lags behind.
+mod guarded {
+    use super::*;
+    use deep_obsidian_memory::bindings::*;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Session<'a> {
+        state: &'a AppState,
+        call: Call,
+        section: Section,
+        opens: AtomicUsize,
+    }
+
+    fn passage(note: &Value) -> Option<&[u8]> {
+        // The entire, unique last section of this fixed synthetic release note.
+        let text = note["text"].as_str()?;
+        let (prefix, procedure) = text.split_once("## Migration\n\n")?;
+        if prefix.contains("## Migration") || procedure.contains('#') {
+            return None;
+        }
+        Some(procedure.as_bytes())
+    }
+
+    impl Receipts for Session<'_> {
+        fn authenticated(&self, vault: &VaultId, operation: &str) -> Option<Receipt> {
+            (*vault == self.section.note.vault_id && self.call.operation == operation).then(|| {
+                Receipt {
+                    call: self.call.clone(),
+                    section: self.section.clone(),
+                    outcome: Outcome::Consulted,
+                    handle: "frozen-handle".into(),
+                }
+            })
+        }
+    }
+
+    impl Metadata for Session<'_> {
+        fn current(&self, operation: &str, note: &Identity, anchor: &str) -> Option<Section> {
+            (operation == self.call.operation
+                && note == &self.section.note
+                && anchor == self.section.anchor)
+                .then(|| self.section.clone())
+        }
+    }
+
+    #[async_trait]
+    impl Reader for Session<'_> {
+        async fn read_section(&self, _: &str, section: &Section) -> Option<Read> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let result = Cost::default()
+                .call(self.state, "read_file", json!({"path":section.path}))
+                .await;
+            if result["path"] != section.path || result["hash"] != section.revision {
+                return None;
+            }
+            Some(Read {
+                section: section.clone(),
+                bytes: passage(&result)?.to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_observed_read_then_fail_closed_on_a_missed_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let state = fixture(root.path()).await;
+        let observed = Cost::default()
+            .call(&state, "read_file", json!({"path":PATH}))
+            .await;
+        let query = Query {
+            query: "Release".into(),
+            project_id: None,
+            valid_at: 30,
+            known_at: 30,
+        };
+        let response = recall(&Frozen, &Frozen, None, &query, None, 1024)
+            .await
+            .unwrap();
+        let fact = &response.facts[0].fact;
+        let call = Call {
+            operation: "op1".into(),
+            actor: "viewer".into(),
+            client: "fixture".into(),
+            session: "s1".into(),
+            branch: "branch".into(),
+            turn: fact.sources[0].clone(),
+            call_id: "c1".into(),
+        };
+        let section = Section {
+            note: Identity {
+                vault_id: fact.vault_id.clone(),
+                mount_generation: 1,
+                incarnation: "n1".into(),
+            },
+            anchor: "Migration".into(),
+            path: observed["path"].as_str().unwrap().into(),
+            revision: observed["hash"].as_str().unwrap().into(),
+            digest: Sha256::digest(passage(&observed).unwrap()).into(),
+        };
+        let selection = Selection::new(fact, call.clone(), section.clone(), Outcome::Consulted);
+        let session = Session {
+            state: &state,
+            call,
+            section,
+            opens: AtomicUsize::new(0),
+        };
+        let mut bindings = Bindings::default();
+        bindings.bind(&session, fact, &selection).unwrap();
+        let linked = recall(
+            &Frozen,
+            &Frozen,
+            Some(&bindings.view(&session)),
+            &query,
+            None,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.opens.load(Ordering::SeqCst), 0);
+        let handle = &linked.facts[0].note_refs[0].handle;
+        assert_eq!(
+            bindings.follow(&session, handle).await.unwrap(),
+            b"Run `migrate --check`.\n"
+        );
+        fs::write(
+            root.path().join("notes").join(PATH),
+            NOTE.replace("--check", "--apply"),
+        )
+        .unwrap();
+        assert!(bindings.follow(&session, handle).await.is_none());
+        bindings.reconcile(handle, &session.section, Change::Retire);
+        assert!(bindings.follow(&session, handle).await.is_none());
+        assert_eq!(session.opens.load(Ordering::SeqCst), 2);
+        let after = recall(
+            &Frozen,
+            &Frozen,
+            Some(&bindings.view(&session)),
+            &query,
+            None,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after, response);
+    }
+}

@@ -2,9 +2,11 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-pub mod bindings;
 mod recall;
 pub use recall::*;
+
+/// Verified metadata and explicit note navigation.
+pub mod bindings;
 
 /// Stable server-issued identity, independent of mount aliases and principals.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
