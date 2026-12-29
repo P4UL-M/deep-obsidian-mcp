@@ -153,23 +153,16 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
     Some(facts)
 }
 
-// Common lexical evidence breaks ties between unrelated provider score scales.
-// Keep the provider order inside each profile. Never consult link availability.
-fn rank(query: &Query, pages: Vec<Vec<Fact>>) -> Vec<Vec<Fact>> {
-    let words = |s: &str| {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect::<HashSet<_>>()
-    };
-    let terms = words(&query.query);
+// Keep each provider's internal order. Compare only the heads using one
+// common score computed on authorized values, independent of link availability.
+fn rank(pages: Vec<Vec<Fact>>, score: impl Fn(&str) -> usize) -> Vec<Vec<Fact>> {
     let mut queues: Vec<_> = pages
         .into_iter()
         .map(|facts| {
             facts
                 .into_iter()
                 .map(|f| {
-                    let score = terms.intersection(&words(&f.value)).count();
+                    let score = score(&f.value);
                     (score, f)
                 })
                 .collect::<std::collections::VecDeque<_>>()
@@ -276,6 +269,31 @@ pub async fn recall(
     scope: Option<&[VaultId]>,
     max_tokens: usize,
 ) -> Result<Recall, RecallError> {
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect::<HashSet<_>>()
+    };
+    let terms = words(&query.query);
+    recall_scored(provider, policy, links, query, scope, max_tokens, |text| {
+        terms.intersection(&words(text)).count()
+    })
+    .await
+}
+
+/// Use one trusted local scoring function for all profiles. It receives
+/// only a fact value and must use the same scale for the entire request.
+/// No remote provider, note index or link resolver participates in scoring.
+pub async fn recall_scored(
+    provider: &impl FactProvider,
+    policy: &impl Access,
+    links: Option<&dyn Links>,
+    query: &Query,
+    scope: Option<&[VaultId]>,
+    max_tokens: usize,
+    score: impl Fn(&str) -> usize + Sync,
+) -> Result<Recall, RecallError> {
     if query.query.trim().is_empty()
         || query
             .project_id
@@ -322,7 +340,7 @@ pub async fn recall(
     response.incomplete.sort();
     let result = pack(
         response,
-        rank(query, pages.into_values().collect()),
+        rank(pages.into_values().collect(), score),
         links,
         max_tokens,
     );
