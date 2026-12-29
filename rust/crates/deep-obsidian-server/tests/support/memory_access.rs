@@ -59,7 +59,31 @@ struct Audience<'a> {
     recipient: Option<&'a AppState>,
 }
 
+// The restricted router supplies live capability checks. A request also
+// holds the control generation across principals and provider work to catch
+// a revoke followed by a grant with exactly the same set of readable IDs.
+struct Request<'a> {
+    audience: &'a Audience<'a>,
+    revision: u64,
+}
+
 impl Audience<'_> {
+    fn revision(&self) -> Result<u64, Denied> {
+        self.session
+            .control
+            .as_ref()
+            .ok_or(Denied)?
+            .revision()
+            .map_err(|_| Denied)
+    }
+
+    fn request(&self) -> Result<Request<'_>, Denied> {
+        Ok(Request {
+            audience: self,
+            revision: self.revision()?,
+        })
+    }
+
     fn permitted(&self, session: &AppState, action: Action) -> Result<BTreeSet<VaultId>, Denied> {
         let principal = &session.access.as_ref().ok_or(Denied)?.principal;
         let scoped = session
@@ -90,11 +114,16 @@ impl Audience<'_> {
             .collect())
     }
 
+    fn readable(&self) -> Result<Vec<VaultId>, Denied> {
+        self.request()?.readable()
+    }
+
     fn destination(&self, selected: &VaultId) -> Result<(), Denied> {
+        let request = self.request()?;
         if self
             .permitted(self.session, Action::Write)?
             .contains(selected)
-            && self.readable()?.contains(selected)
+            && request.readable()?.contains(selected)
         {
             Ok(())
         } else {
@@ -103,12 +132,20 @@ impl Audience<'_> {
     }
 }
 
-impl Access for Audience<'_> {
+impl Access for Request<'_> {
     fn readable(&self) -> Result<Vec<VaultId>, Denied> {
-        let mut ids = self.permitted(self.session, Action::Read)?;
-        if let Some(other) = self.recipient {
-            let allowed = self.permitted(other, Action::Read)?;
+        if self.audience.revision()? != self.revision {
+            return Err(Denied);
+        }
+        let mut ids = self
+            .audience
+            .permitted(self.audience.session, Action::Read)?;
+        if let Some(other) = self.audience.recipient {
+            let allowed = self.audience.permitted(other, Action::Read)?;
             ids.retain(|id| allowed.contains(id));
+        }
+        if self.audience.revision()? != self.revision {
+            return Err(Denied);
         }
         Ok(ids.into_iter().collect())
     }
@@ -188,6 +225,7 @@ async fn read_all_including_shared_write_one_and_intersect_before_delegation() {
 }
 
 struct Revoke<'a> {
+    restore: bool,
     state: &'a AppState,
     calls: Mutex<Vec<VaultId>>,
 }
@@ -202,6 +240,14 @@ impl FactProvider for Revoke<'_> {
             .unwrap()
             .revoke("laura", "shared")
             .unwrap();
+        if self.restore {
+            self.state
+                .control
+                .as_ref()
+                .unwrap()
+                .grant("laura", "shared", Role::Reader, &["shared".into()])
+                .unwrap();
+        }
         Ok(Page {
             facts: vec![],
             partial: false,
@@ -219,29 +265,35 @@ async fn live_revocation_fences_the_response_even_in_an_existing_session() {
         session: &session,
         recipient: None,
     };
-    let provider = Revoke {
-        state: &f.state,
-        calls: Mutex::default(),
-    };
-    let query = Query {
-        query: "synthetic".into(),
-        project_id: None,
-        known_at: 0,
-        valid_at: 0,
-    };
-    let shared = VaultId("v3".into());
-    assert_eq!(
-        recall(
-            &provider,
-            &access,
-            None,
-            &query,
-            Some(std::slice::from_ref(&shared)),
-            1024
-        )
-        .await,
-        Err(RecallError::Denied)
-    );
-    assert_eq!(*provider.calls.lock().unwrap(), [shared]);
+    for restore in [true, false] {
+        let provider = Revoke {
+            restore,
+            state: &f.state,
+            calls: Mutex::default(),
+        };
+        let query = Query {
+            query: "synthetic".into(),
+            project_id: None,
+            known_at: 0,
+            valid_at: 0,
+        };
+        let shared = VaultId("v3".into());
+        assert_eq!(
+            recall(
+                &provider,
+                &access.request().unwrap(),
+                None,
+                &query,
+                Some(std::slice::from_ref(&shared)),
+                1024
+            )
+            .await,
+            Err(RecallError::Denied)
+        );
+        assert_eq!(
+            *provider.calls.lock().unwrap(),
+            std::slice::from_ref(&shared)
+        );
+    }
     assert_eq!(access.readable().unwrap(), [VaultId("v2".into())]);
 }
