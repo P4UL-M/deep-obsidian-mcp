@@ -771,6 +771,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "deep-obsidian-memory"
+version = "0.2.0-alpha.16"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "deep-obsidian-server"
 version = "0.2.0-alpha.16"
 dependencies = [
