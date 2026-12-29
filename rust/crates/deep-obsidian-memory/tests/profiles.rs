@@ -70,10 +70,15 @@ impl FactProvider for Federation {
             }
             "stale" => fact.time.recorded_until = Some(5),
             "private" => fact.value = "Noise".into(),
-            "conflict" | "cutoff" => {
+            "missing-group" => fact.status = Status::Disputed,
+            "filtered" | "conflict" | "cutoff" => {
+                if id.0 == "filtered" {
+                    fact.time.recorded_until = Some(5);
+                }
                 fact.status = Status::Disputed;
                 fact.conflict_group = Some("schedule".into());
                 facts.push(fact.clone());
+                fact.time.recorded_until = None;
                 fact.id = "alternative".into();
                 fact.value = "Launch on Tuesday".into();
             }
@@ -168,4 +173,15 @@ async fn incomplete_profiles_never_settle_disputes_or_hide_timeouts() {
     assert_eq!(response.incomplete, [vault("cutoff"), vault("slow")]);
     assert_eq!(response.facts.len(), 1);
     assert_eq!(response.facts[0].fact.vault_id, vault("shared"));
+}
+
+#[tokio::test]
+async fn reject_ungrouped_or_temporally_one_sided_disputes() {
+    for profile in ["missing-group", "filtered"] {
+        let f = Federation::new(&[profile]);
+        assert_eq!(
+            recall(&f, &f, None, &query(), None, 1024).await,
+            Err(RecallError::Unavailable)
+        );
+    }
 }

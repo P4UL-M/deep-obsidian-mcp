@@ -4,6 +4,21 @@ use async_trait::async_trait;
 use deep_obsidian_memory::*;
 use std::collections::BTreeSet;
 
+// A tiny frozen bilingual vocabulary stands in for a common local scorer.
+// Only terms and values are visible. No answer key, profile IDs or links.
+fn overlap(question: &str, value: &str) -> usize {
+    let terms = |s: &str| {
+        s.split_whitespace()
+            .map(|w| match w.to_lowercase().as_str() {
+                "release" => "déploiement".to_owned(),
+                "approver" => "valide".to_owned(),
+                _ => w.to_lowercase(),
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    terms(question).intersection(&terms(value)).count()
+}
+
 struct Corpus {
     flat: bool,
     rows: Vec<Fact>,
@@ -24,12 +39,6 @@ impl Access for Corpus {
 impl FactProvider for Corpus {
     async fn recall(&self, id: &VaultId, query: &Query, limit: usize) -> Result<Page, Unavailable> {
         assert_ne!(id.0, "unauthorized");
-        let terms = |s: &str| {
-            s.split_whitespace()
-                .map(str::to_lowercase)
-                .collect::<BTreeSet<_>>()
-        };
-        let query_terms = terms(&query.query);
         let mut hits = vec![];
         for fact in &self.rows {
             if fact.vault_id.0 == "unauthorized" || (!self.flat && fact.vault_id != *id) {
@@ -37,14 +46,41 @@ impl FactProvider for Corpus {
             }
             let mut item = fact.clone();
             item.vault_id = id.clone();
-            let overlap = query_terms.intersection(&terms(&item.value)).count();
-            hits.push((overlap, item));
+            hits.push((overlap(&query.query, &item.value), item));
         }
         hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         Ok(Page {
             partial: hits.len() > limit,
             facts: hits.into_iter().take(limit).map(|(_, fact)| fact).collect(),
         })
+    }
+}
+
+#[tokio::test]
+async fn report_the_cross_language_gap_in_the_lexical_merge() {
+    let mut corpus = Corpus {
+        flat: true,
+        rows: vec![
+            row("aaa", "owner", "The release approver is Dana"),
+            row("bbb", "audit", "Audit du déploiement"),
+            row("ccc", "stale", "Procédure de déploiement"),
+        ],
+    };
+    let question = "qui valide le déploiement";
+    for budget in [256, 1024, 2048] {
+        corpus.flat = true;
+        let baseline = metrics(&corpus, question, "owner", budget).await;
+        assert_eq!(baseline, [1.0; 3]);
+        corpus.flat = false;
+        let scores = measure(&corpus, question, "owner", budget, false).await;
+        let paired = metrics(&corpus, question, "owner", budget).await;
+        assert_eq!(paired, baseline);
+        eprintln!("translation budget={budget} [MRR, nDCG@5, recall] flat={baseline:?} lexical={scores:?} common={paired:?}");
+        // The large-budget exhaustive view must retain the witness. Report
+        // its position independently so a ranking improvement can pass too.
+        if budget >= 1024 {
+            assert_eq!(scores[2], 1.);
+        }
     }
 }
 
@@ -68,15 +104,31 @@ fn row(vault: &str, id: &str, value: &str) -> Fact {
 
 // One relevant answer per question. If the answer is absent, all metrics are zero.
 async fn metrics(corpus: &Corpus, question: &str, target: &str, budget: usize) -> [f64; 3] {
+    measure(corpus, question, target, budget, true).await
+}
+
+async fn measure(
+    corpus: &Corpus,
+    question: &str,
+    target: &str,
+    budget: usize,
+    common: bool,
+) -> [f64; 3] {
     let query = Query {
         query: question.into(),
         project_id: None,
         valid_at: 10,
         known_at: 10,
     };
-    let answer = recall(corpus, corpus, None, &query, None, budget)
+    let answer = if common {
+        recall_scored(corpus, corpus, None, &query, None, budget, |text| {
+            overlap(question, text)
+        })
         .await
-        .unwrap();
+    } else {
+        recall(corpus, corpus, None, &query, None, budget).await
+    }
+    .unwrap();
     assert!(answer.wire_bytes() <= budget);
     assert!(!serde_json::to_string(&answer)
         .unwrap()
