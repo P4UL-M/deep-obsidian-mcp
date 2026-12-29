@@ -2,6 +2,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+mod recall;
+pub use recall::*;
+
 /// Stable server-issued identity, independent of mount aliases and principals.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct VaultId(pub String);

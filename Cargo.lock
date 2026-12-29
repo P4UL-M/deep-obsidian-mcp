@@ -775,6 +775,7 @@ name = "deep-obsidian-memory"
 version = "0.2.0-alpha.16"
 dependencies = [
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -798,6 +799,7 @@ dependencies = [
  "deep-obsidian-control",
  "deep-obsidian-core",
  "deep-obsidian-index",
+ "deep-obsidian-memory",
  "deep-obsidian-types",
  "futures-util",
  "notify",
@@ -809,6 +811,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

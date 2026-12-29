@@ -36,6 +36,8 @@ tracing-subscriber.workspace = true
 urlencoding.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
+deep-obsidian-memory = { path = "../deep-obsidian-memory" }
 # The multi-mount suite drives an ALGOLIA mount end to end, which needs the crate's
 # in-process mock Algolia. A dev-dependency rather than a real one: the server never
 # talks to Algolia itself — it does so through `deep-obsidian-backend` — so the mock is
