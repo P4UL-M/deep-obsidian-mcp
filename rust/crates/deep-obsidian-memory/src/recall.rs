@@ -16,6 +16,8 @@ pub struct Denied;
 
 /// Server-side intersection of the current principal, intended audience and
 /// verified vault incarnations. Reject inconsistent grants across aliases.
+/// Bind this policy to one request and fail if its policy generation changes,
+/// including a revoke followed by a re-grant of the same capabilities.
 pub trait Access: Sync {
     fn readable(&self) -> Result<Vec<VaultId>, Denied>;
 }
@@ -105,6 +107,7 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
                 .conflict_group
                 .as_ref()
                 .is_some_and(|group| group.trim().is_empty())
+            || (fact.status == crate::Status::Disputed && fact.conflict_group.is_none())
             || fact.sources.is_empty()
             || fact.by.trim().is_empty()
             || fact.value.trim().is_empty()
@@ -133,6 +136,18 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
         } else {
             ids.insert(fact.id.clone(), facts.len());
             facts.push(fact);
+        }
+    }
+    // A project or time filter must not silently resolve a disagreement.
+    for fact in &facts {
+        if fact.status == crate::Status::Disputed
+            && !facts.iter().any(|other| {
+                other.conflict_group == fact.conflict_group
+                    && other.project_id == fact.project_id
+                    && other.value != fact.value
+            })
+        {
+            return None;
         }
     }
     Some(facts)
@@ -201,12 +216,10 @@ fn pack(
     links: Option<&dyn Links>,
     budget: usize,
 ) -> Result<Recall, RecallError> {
-    if response.wire_bytes() > budget {
-        response.incomplete.clear();
-        if response.wire_bytes() > budget {
-            return Err(RecallError::InsufficientBudget);
-        }
-    }
+    // Optional profile IDs must never displace a fact or the truncation
+    // indicator. Keep the partial flag even when the IDs cannot fit.
+    let diagnostics = std::mem::take(&mut response.incomplete);
+    let mut boundaries = Vec::new();
     for group in groups {
         let before = response.facts.len();
         response.facts.extend(group.into_iter().map(|fact| Hit {
@@ -214,12 +227,22 @@ fn pack(
             note_refs: vec![],
         }));
         if response.wire_bytes() > budget {
-            response.facts.truncate(before);
             response.insufficient_budget = true;
-            if response.wire_bytes() > budget {
-                return Err(RecallError::InsufficientBudget);
+            response.facts.truncate(before);
+            while response.wire_bytes() > budget {
+                response
+                    .facts
+                    .truncate(boundaries.pop().ok_or(RecallError::InsufficientBudget)?);
             }
             break;
+        }
+        boundaries.push(before);
+    }
+    response.incomplete = diagnostics;
+    if response.wire_bytes() > budget {
+        response.incomplete.clear();
+        if response.wire_bytes() > budget {
+            return Err(RecallError::InsufficientBudget);
         }
     }
     if let Some(links) = links {
@@ -302,9 +325,9 @@ pub async fn recall(
         rank(query, pages.into_values().collect()),
         links,
         max_tokens,
-    )?;
+    );
     if authorized(policy, scope)? != vaults {
         return Err(RecallError::Denied);
     }
-    Ok(result)
+    result
 }
