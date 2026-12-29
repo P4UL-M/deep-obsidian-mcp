@@ -21,6 +21,9 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 #[path = "support/mutation_gate.rs"]
 mod mutation_gate;
 
+#[path = "support/memory_access.rs"]
+mod memory_access;
+
 struct Fixture {
     base: PathBuf,
     state: AppState,
