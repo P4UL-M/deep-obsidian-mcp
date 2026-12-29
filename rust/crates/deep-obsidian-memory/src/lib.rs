@@ -1,4 +1,6 @@
 //! Offline memory contracts. The server owns authorization and vault access.
+pub mod ledger;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 

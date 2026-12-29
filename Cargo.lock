@@ -776,8 +776,10 @@ version = "0.2.0-alpha.16"
 dependencies = [
  "async-trait",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
