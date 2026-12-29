@@ -201,12 +201,10 @@ fn pack(
     links: Option<&dyn Links>,
     budget: usize,
 ) -> Result<Recall, RecallError> {
-    if response.wire_bytes() > budget {
-        response.incomplete.clear();
-        if response.wire_bytes() > budget {
-            return Err(RecallError::InsufficientBudget);
-        }
-    }
+    // Optional profile IDs must never displace a fact or the truncation
+    // indicator. Keep the partial flag even when the IDs cannot fit.
+    let diagnostics = std::mem::take(&mut response.incomplete);
+    let mut boundaries = Vec::new();
     for group in groups {
         let before = response.facts.len();
         response.facts.extend(group.into_iter().map(|fact| Hit {
@@ -214,12 +212,22 @@ fn pack(
             note_refs: vec![],
         }));
         if response.wire_bytes() > budget {
-            response.facts.truncate(before);
             response.insufficient_budget = true;
-            if response.wire_bytes() > budget {
-                return Err(RecallError::InsufficientBudget);
+            response.facts.truncate(before);
+            while response.wire_bytes() > budget {
+                response
+                    .facts
+                    .truncate(boundaries.pop().ok_or(RecallError::InsufficientBudget)?);
             }
             break;
+        }
+        boundaries.push(before);
+    }
+    response.incomplete = diagnostics;
+    if response.wire_bytes() > budget {
+        response.incomplete.clear();
+        if response.wire_bytes() > budget {
+            return Err(RecallError::InsufficientBudget);
         }
     }
     if let Some(links) = links {
