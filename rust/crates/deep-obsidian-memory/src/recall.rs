@@ -82,6 +82,15 @@ fn within(t: i64, start: Option<i64>, end: Option<i64>) -> bool {
     start.is_none_or(|s| t >= s) && end.is_none_or(|e| t < e)
 }
 
+impl Fact {
+    pub(crate) fn matches_query(&self, query: &Query) -> bool {
+        let time = &self.time;
+        within(query.known_at, Some(time.recorded_at), time.recorded_until)
+            && within(query.valid_at, time.valid_from, time.valid_until)
+            && (query.project_id.is_none() || query.project_id == self.project_id)
+    }
+}
+
 // Treat a mismatched namespace as a failed profile, including its diagnostics.
 fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
     if page.facts.len() > PER_VAULT {
@@ -102,11 +111,7 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
         {
             return None;
         }
-        let time = &fact.time;
-        if !within(query.known_at, Some(time.recorded_at), time.recorded_until)
-            || !within(query.valid_at, time.valid_from, time.valid_until)
-            || (query.project_id.is_some() && query.project_id != fact.project_id)
-        {
+        if !fact.matches_query(query) {
             continue;
         }
         let mut sources = HashSet::new();
