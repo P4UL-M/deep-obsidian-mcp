@@ -70,7 +70,7 @@ impl FactProvider for Federation {
             }
             "stale" => fact.time.recorded_until = Some(5),
             "private" => fact.value = "Noise".into(),
-            "conflict" => {
+            "conflict" | "cutoff" => {
                 fact.status = Status::Disputed;
                 fact.conflict_group = Some("schedule".into());
                 facts.push(fact.clone());
@@ -85,7 +85,7 @@ impl FactProvider for Federation {
         facts.extend([fact.clone(), fact]);
         Ok(Page {
             facts,
-            partial: false,
+            partial: id.0 == "cutoff",
         })
     }
 }
@@ -158,4 +158,14 @@ async fn alternatives_are_atomic_under_the_wire_limit() {
         recall(&f, &f, None, &query(), None, 1).await,
         Err(RecallError::InsufficientBudget)
     );
+}
+
+#[tokio::test]
+async fn incomplete_profiles_never_settle_disputes_or_hide_timeouts() {
+    let f = Federation::new(&["cutoff", "slow", "shared"]);
+    let response = recall(&f, &f, None, &query(), None, 1024).await.unwrap();
+    assert!(response.partial);
+    assert_eq!(response.incomplete, [vault("cutoff"), vault("slow")]);
+    assert_eq!(response.facts.len(), 1);
+    assert_eq!(response.facts[0].fact.vault_id, vault("shared"));
 }

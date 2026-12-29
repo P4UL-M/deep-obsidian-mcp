@@ -100,7 +100,11 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
     let mut facts = vec![];
     for mut fact in page.facts {
         if fact.vault_id != *vault
-            || fact.id.is_empty()
+            || fact.id.trim().is_empty()
+            || fact
+                .conflict_group
+                .as_ref()
+                .is_some_and(|group| group.trim().is_empty())
             || fact.sources.is_empty()
             || fact.by.trim().is_empty()
             || fact.value.trim().is_empty()
@@ -110,6 +114,11 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
                 .any(|s| s.source_id.is_empty() || s.revision.is_empty())
         {
             return None;
+        }
+        // Never present one alternative as settled when the rest of the
+        // conflict may have been lost to the provider's window.
+        if page.partial && fact.conflict_group.is_some() {
+            continue;
         }
         if !fact.matches_query(query) {
             continue;
@@ -258,6 +267,9 @@ pub async fn recall(
         .map(|vault| async move {
             if !policy.readable()?.contains(vault) {
                 return Err(Denied);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok((vault, None));
             }
             let result =
                 tokio::time::timeout_at(deadline, provider.recall(vault, query, PER_VAULT)).await;
