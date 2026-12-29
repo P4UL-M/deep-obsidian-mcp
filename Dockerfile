@@ -71,6 +71,7 @@ COPY rust/crates/deep-obsidian-config/Cargo.toml ./rust/crates/deep-obsidian-con
 COPY rust/crates/deep-obsidian-control/Cargo.toml ./rust/crates/deep-obsidian-control/
 COPY rust/crates/deep-obsidian-core/Cargo.toml ./rust/crates/deep-obsidian-core/
 COPY rust/crates/deep-obsidian-index/Cargo.toml ./rust/crates/deep-obsidian-index/
+COPY rust/crates/deep-obsidian-memory/Cargo.toml ./rust/crates/deep-obsidian-memory/
 COPY rust/crates/deep-obsidian-server/Cargo.toml ./rust/crates/deep-obsidian-server/
 COPY rust/crates/deep-obsidian-types/Cargo.toml ./rust/crates/deep-obsidian-types/
 RUN set -eux; \

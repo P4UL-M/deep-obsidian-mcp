@@ -1,0 +1,107 @@
+//! Offline memory contracts. The server owns authorization and vault access.
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+mod recall;
+pub use recall::*;
+
+/// Stable server-issued identity, independent of mount aliases and principals.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct VaultId(pub String);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Source {
+    pub source_id: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NoteRef {
+    pub vault_id: VaultId,
+    #[serde(rename = "ref")]
+    pub handle: String,
+    pub path: String,
+    pub anchor: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Decision,
+    Preference,
+    Observation,
+    Procedure,
+    Event,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Confirmed,
+    Proposed,
+    Disputed,
+    Retracted,
+}
+
+/// A validated assertion. Providers cannot attach note data.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Fact {
+    pub id: String,
+    pub vault_id: VaultId,
+    pub kind: Kind,
+    pub value: String,
+    pub status: Status,
+    pub by: String,
+    pub sources: Vec<Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub time: Timeline,
+}
+
+/// UTC Unix seconds. Intervals are half-open in both dimensions.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Timeline {
+    pub recorded_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub query: String,
+    pub project_id: Option<String>,
+    pub valid_at: i64,
+    pub known_at: i64,
+}
+
+pub struct Page {
+    pub facts: Vec<Fact>,
+    pub partial: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("fact provider unavailable")]
+pub struct Unavailable;
+
+/// One pre-authorized vault per request. Never return passages or remote errors.
+#[async_trait]
+pub trait FactProvider: Sync {
+    async fn recall(
+        &self,
+        vault: &VaultId,
+        query: &Query,
+        limit: usize,
+    ) -> Result<Page, Unavailable>;
+}
