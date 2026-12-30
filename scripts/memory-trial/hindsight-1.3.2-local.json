@@ -1,0 +1,259 @@
+{
+  "api": "1.3.2",
+  "arms": {
+    "hash_chunks": {
+      "cleanup_failed": 0,
+      "missing_proof": [
+        {
+          "expected": "d1",
+          "found": false,
+          "known": 20,
+          "language": "fr",
+          "member": "A",
+          "supported": false
+        },
+        {
+          "expected": "a",
+          "found": false,
+          "known": 40,
+          "language": "en",
+          "member": "A",
+          "supported": false
+        },
+        {
+          "expected": "b",
+          "found": false,
+          "known": 40,
+          "language": "fr",
+          "member": "B",
+          "supported": false
+        },
+        {
+          "expected": "d1",
+          "found": false,
+          "known": 20,
+          "language": "fr",
+          "member": "B",
+          "supported": false
+        }
+      ],
+      "recall": {
+        "calls": 38,
+        "p95_ms": 11.527,
+        "reply_bytes": 25142,
+        "request_bytes": 7148
+      },
+      "retain_to_list_ms": [
+        545.444,
+        539.596,
+        535.181,
+        532.497,
+        796.328
+      ],
+      "scores": {
+        "actor_in_text": 5,
+        "approved_documents": 5,
+        "deleted_units": 1,
+        "denied_before_dispatch": 3,
+        "document_hits": 13,
+        "documents_with_actor": 5,
+        "documents_with_label": 5,
+        "isolated": 1,
+        "label_hits": 13,
+        "questions": 17,
+        "raw_tombstoned_hits": 0,
+        "remaining_units": 0,
+        "scoped_correction_hit": 1,
+        "suppressed_before_purge": 1,
+        "unique_witnesses": 5,
+        "units": 5,
+        "validated_top1": 13,
+        "verbatim_units": 5
+      }
+    },
+    "minilm_chunks": {
+      "cleanup_failed": 0,
+      "missing_proof": [],
+      "recall": {
+        "calls": 38,
+        "p95_ms": 13.773,
+        "reply_bytes": 40521,
+        "request_bytes": 7148
+      },
+      "retain_to_list_ms": [
+        272.283,
+        536.153,
+        532.36,
+        530.435,
+        797.635
+      ],
+      "scores": {
+        "actor_in_text": 5,
+        "approved_documents": 5,
+        "deleted_units": 1,
+        "denied_before_dispatch": 3,
+        "document_hits": 17,
+        "documents_with_actor": 5,
+        "documents_with_label": 5,
+        "isolated": 1,
+        "label_hits": 17,
+        "questions": 17,
+        "raw_tombstoned_hits": 0,
+        "remaining_units": 0,
+        "scoped_correction_hit": 1,
+        "suppressed_before_purge": 1,
+        "unique_witnesses": 5,
+        "units": 5,
+        "validated_top1": 17,
+        "verbatim_units": 5
+      }
+    },
+    "minilm_qwen": {
+      "cleanup_failed": 0,
+      "missing_proof": [
+        {
+          "expected": "d2",
+          "found": true,
+          "known": 40,
+          "language": "fr",
+          "member": "A",
+          "supported": false
+        },
+        {
+          "expected": "d2",
+          "found": true,
+          "known": 40,
+          "language": "en",
+          "member": "A",
+          "supported": false
+        },
+        {
+          "expected": "d2",
+          "found": true,
+          "known": 40,
+          "language": "fr",
+          "member": "B",
+          "supported": false
+        },
+        {
+          "expected": "d2",
+          "found": true,
+          "known": 40,
+          "language": "en",
+          "member": "B",
+          "supported": false
+        }
+      ],
+      "model": {
+        "generated_tokens": 326,
+        "input_tokens": 18555,
+        "requests": 5,
+        "wall_s": 38.44
+      },
+      "recall": {
+        "calls": 38,
+        "p95_ms": 15.11,
+        "reply_bytes": 37312,
+        "request_bytes": 7148
+      },
+      "retain_to_list_ms": [
+        9085.944,
+        8353.787,
+        8100.989,
+        8077.802,
+        8327.568
+      ],
+      "scores": {
+        "actor_in_text": 4,
+        "approved_documents": 5,
+        "deleted_units": 1,
+        "denied_before_dispatch": 3,
+        "document_hits": 17,
+        "documents_with_actor": 4,
+        "documents_with_label": 4,
+        "isolated": 1,
+        "label_hits": 13,
+        "questions": 17,
+        "raw_tombstoned_hits": 0,
+        "remaining_units": 0,
+        "scoped_correction_hit": 1,
+        "suppressed_before_purge": 1,
+        "unique_witnesses": 4,
+        "units": 5,
+        "validated_top1": 13,
+        "verbatim_units": 0
+      }
+    },
+    "minilm_qwen_sentence": {
+      "cleanup_failed": 0,
+      "missing_proof": [],
+      "model": {
+        "generated_tokens": 331,
+        "input_tokens": 18547,
+        "requests": 5,
+        "wall_s": 41.744
+      },
+      "recall": {
+        "calls": 38,
+        "p95_ms": 23.659,
+        "reply_bytes": 38745,
+        "request_bytes": 7148
+      },
+      "retain_to_list_ms": [
+        8829.397,
+        8846.728,
+        8864.064,
+        8627.655,
+        9092.721
+      ],
+      "scores": {
+        "actor_in_text": 4,
+        "approved_documents": 5,
+        "deleted_units": 1,
+        "denied_before_dispatch": 3,
+        "document_hits": 17,
+        "documents_with_actor": 5,
+        "documents_with_label": 5,
+        "isolated": 1,
+        "label_hits": 17,
+        "questions": 17,
+        "raw_tombstoned_hits": 0,
+        "remaining_units": 0,
+        "scoped_correction_hit": 1,
+        "suppressed_before_purge": 1,
+        "unique_witnesses": 5,
+        "units": 5,
+        "validated_top1": 17,
+        "verbatim_units": 0
+      }
+    }
+  },
+  "recovery_with_local_extraction": {
+    "archived_operations": 1,
+    "banks_removed": 2,
+    "delete_ms": 11,
+    "documents": 2,
+    "export_ms": 431,
+    "old_residue": [
+      "documents/000000.json"
+    ],
+    "post_delete_operations": 4,
+    "post_delete_residue": [],
+    "post_delete_zip_bytes": 3075,
+    "reexport_ms": 447,
+    "regenerated_chunks": 2,
+    "regenerated_units": 2,
+    "restore_ms": 654,
+    "restored_jobs": {},
+    "retain_ms": 17172,
+    "retain_tokens": [
+      3770,
+      3764
+    ],
+    "stale_restore_blocked": true,
+    "units": 2,
+    "verbatim_units": 0,
+    "zip_bytes": 2961
+  },
+  "synthetic_only": true
+}
