@@ -78,6 +78,8 @@ RUN set -eux; \
     for crate in rust/crates/*/; do mkdir -p "$crate/src"; : > "$crate/src/lib.rs"; done; \
     printf 'fn main() {}\n' > rust/crates/deep-obsidian-cli/src/main.rs; \
     printf 'fn main() {}\n' > rust/crates/deep-obsidian-cli/src/service_main.rs; \
+    mkdir -p rust/crates/deep-obsidian-memory/examples; \
+    printf 'fn main() {}\n' > rust/crates/deep-obsidian-memory/examples/synthetic_capture.rs; \
     cargo build --release --locked -p deep-obsidian-cli
 
 # The real sources. Every `.rs` is touched afterwards because cargo's freshness
