@@ -1,9 +1,10 @@
 # Memory provider trial, slice 0b
 
-**Decision pending.** Hindsight 1.3.2 is a candidate. The trial uses an injected
-transport, synthetic responses and a frozen local witness. No service is wired
-into the CLI, MCP server or build. This measures the cost and behavior of a
-specific wire contract. Model quality, deployment cost and recovery remain open.
+**Decision deferred.** The [loopback results](../scripts/memory-trial/README.md#live-loopback-comparison)
+now cover the pinned API, local extraction, bilingual recall, deletion and a
+database transfer. Losing the effective day of a correction blocks adoption.
+The sections below describe the earlier wire and archive controls. These
+experiments run only on synthetic data and add no service to the application.
 
 ## Reproduce
 

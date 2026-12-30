@@ -2,6 +2,7 @@
 
 import argparse
 import collections
+import dataclasses
 from dataclasses import dataclass
 import http.client
 import json
@@ -363,7 +364,14 @@ class Trial:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-port", type=int, metavar="PORT")
+    parser.add_argument("--single-sentence", action="store_true",
+                        help="rerun with only the approved date-bearing sentence for the correction")
     options = parser.parse_args()
+    if options.single_sentence:
+        source = CORPUS["d2"]
+        # Change only the approved bytes. Keep the assigned source identity
+        # inside a fresh bank, timestamp, speaker and frozen questions.
+        CORPUS["d2"] = dataclasses.replace(source, content=source.content.split(". ", 1)[1])
     if options.disposable_port is not None and not 1024 <= options.disposable_port <= 65535:
         parser.error("port must be in [1024,65535]")
     trial = Trial(LocalHTTP(options.disposable_port) if options.disposable_port else Synthetic())
@@ -375,6 +383,7 @@ def main():
     finally:
         remaining = trial.close()
     report = trial.report()
+    report["correction_input"] = "sentence" if options.single_sentence else "segment"
     report["cleanup_failed"] = remaining
     report["error"] = error
     print(json.dumps(report, indent=2))
