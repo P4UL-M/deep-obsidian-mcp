@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 mod recall;
 pub use recall::*;
 
+/// Verified metadata and explicit note navigation.
+pub mod bindings;
+
 /// Stable server-issued identity, independent of mount aliases and principals.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct VaultId(pub String);
