@@ -8,6 +8,16 @@ use std::ops::Range;
 #[serde(deny_unknown_fields)]
 struct Batch {
     claims: Vec<Selection>,
+    #[serde(default)]
+    causes: Vec<Cause>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cause {
+    cause: usize,
+    effect: usize,
+    proof: usize,
 }
 
 #[derive(Deserialize)]
@@ -209,7 +219,11 @@ fn schedule(sentence: &str) -> Option<(String, usize)> {
     Some((slot.join(" "), weekday?))
 }
 
-pub(super) fn claims(json: &str, evidence: &Evidence) -> Result<Vec<Claim>, Unavailable> {
+pub(super) fn claims(
+    json: &str,
+    evidence: &Evidence,
+    causal_links: bool,
+) -> Result<Vec<Claim>, Unavailable> {
     let batch: Batch = serde_json::from_str(json).map_err(|_| Unavailable)?;
     if batch.claims.len() > 16 {
         return Err(Unavailable);
@@ -252,6 +266,7 @@ pub(super) fn claims(json: &str, evidence: &Evidence) -> Result<Vec<Claim>, Unav
             status: c.status,
             group: c.group,
             entities: c.entities,
+            causal: None,
         });
     }
     claims.sort_by_key(|claim| claim.span.start);
@@ -281,6 +296,39 @@ pub(super) fn claims(json: &str, evidence: &Evidence) -> Result<Vec<Claim>, Unav
                 }
             }
         }
+    }
+    if !batch.causes.is_empty()
+        && (!causal_links || evidence.speaker != Speaker::User || batch.causes.len() > 16)
+    {
+        return Err(Unavailable);
+    }
+    for link in batch.causes {
+        let endpoint = |n: usize| {
+            let sentence = *units.get(n.checked_sub(1)?)?;
+            let i = claims.iter().position(|claim| {
+                claim.kind == Kind::Observation
+                    && claim.status == Status::Confirmed
+                    && &text[claim.span.clone()] == sentence
+            })?;
+            Some((i, sentence.trim_end_matches('.').to_lowercase()))
+        };
+        let (a, cause) = endpoint(link.cause).ok_or(Unavailable)?;
+        let (b, effect) = endpoint(link.effect).ok_or(Unavailable)?;
+        let (p, proof) = endpoint(link.proof).ok_or(Unavailable)?;
+        // A model proposal is necessary but never sufficient. Match the entire
+        // witness, in the declared direction, against both approved statements.
+        if a == b
+            || p == a
+            || p == b
+            || cause == effect
+            || claims[p].causal.is_some()
+            || ![" because ", " parce que "]
+                .iter()
+                .any(|marker| proof == format!("{effect}{marker}{cause}"))
+        {
+            return Err(Unavailable);
+        }
+        claims[p].causal = Some((claims[a].span.clone(), claims[b].span.clone()));
     }
     Ok(claims)
 }

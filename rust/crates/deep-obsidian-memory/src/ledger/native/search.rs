@@ -86,14 +86,20 @@ fn search(
         .join(" OR ");
     let mut statement=db.prepare(
         "SELECT a.id,a.source,a.revision,a.start_byte,a.end_byte,a.kind,a.status,a.conflict_group,
-                m.project_id,child.recorded_at,CASE WHEN encoder=?1 THEN vector END,
-                r.valid_from,r.valid_until,profile.signature,e.kind,e.name,e.alias
+                m.project_id,child.recorded_at,CASE WHEN a.encoder=?1 THEN a.vector END,
+                r.valid_from,r.valid_until,profile.signature,e.kind,e.name,e.alias,
+                cause.start_byte,cause.end_byte,effect.start_byte,effect.end_byte
          FROM assertions a
          JOIN revisions r USING(vault,source,revision)
          JOIN messages m USING(vault,source)
          LEFT JOIN revisions child ON child.vault=r.vault AND child.source=r.source AND child.parent=r.revision
          LEFT JOIN preferences profile ON profile.assertion=a.id
          LEFT JOIN entity_subjects e ON e.assertion=a.id
+         LEFT JOIN causal_edges link ON link.proof=a.id
+         LEFT JOIN assertions cause ON cause.id=link.cause AND cause.vault=a.vault
+              AND cause.source=a.source AND cause.revision=a.revision
+         LEFT JOIN assertions effect ON effect.id=link.effect AND effect.vault=a.vault
+              AND effect.source=a.source AND effect.revision=a.revision
          WHERE a.vault=?2 AND m.head IS NOT NULL AND (?3 IS NULL OR m.project_id=?3)
            AND r.recorded_at<=?4 AND (child.recorded_at IS NULL OR ?4<child.recorded_at)
            AND (r.valid_from IS NULL OR r.valid_from<=?7)
@@ -134,8 +140,23 @@ fn search(
         if !proof.verifies(start..end, quote) {
             return Err(Error::Storage);
         }
+        // A single visibility check covers all three assertion spans. Both
+        // endpoints are foreign keys constrained to the proof's exact revision.
+        let fact_id = |lo: usize, hi: usize| format!("{}:{lo}:{hi}", source.revision);
+        let causal_link = match (
+            row.get::<_, Option<usize>>(17)?,
+            row.get::<_, Option<usize>>(19)?,
+        ) {
+            (Some(a), Some(b)) => Some(crate::CausalLink {
+                cause_id: fact_id(a, row.get(18)?),
+                effect_id: fact_id(b, row.get(20)?),
+            }),
+            (None, None) => None,
+            _ => return Err(Error::Storage),
+        };
         let fact = Fact {
-            id: format!("{}:{start}:{end}", source.revision),
+            causal_link,
+            id: fact_id(start, end),
             vault_id: vault.clone(),
             kind: serde_json::from_str(&row.get::<_, String>(5)?).map_err(|_| Error::Storage)?,
             value: quote.to_owned(),

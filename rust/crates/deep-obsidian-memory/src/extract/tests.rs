@@ -36,7 +36,11 @@ fn completion(content: &str) -> Vec<u8> {
 }
 
 fn validate(row: &Evidence, claims: Value) -> Result<Vec<Claim>, Unavailable> {
-    parse(&completion(&json!({"claims":claims}).to_string()), row)
+    parse(
+        &completion(&json!({"claims":claims}).to_string()),
+        row,
+        false,
+    )
 }
 
 #[test]
@@ -49,7 +53,7 @@ fn quote_is_a_unique_utf8_range_even_with_a_pure_json_fence() {
         json.to_string(),
         format!("\u{60}\u{60}\u{60}JSON\r\n{json}\n\u{60}\u{60}\u{60}"),
     ] {
-        let facts = parse(&completion(&block), &source).unwrap();
+        let facts = parse(&completion(&block), &source, false).unwrap();
         assert_eq!(facts.len(), 1);
         assert!(source.verifies(facts[0].span.clone(), APPROVED));
         assert_eq!(facts[0].entities, ["Comète"]);
@@ -193,11 +197,11 @@ fn reject_incomplete_or_decorated_completions() {
         "[]",
         "",
     ] {
-        assert!(parse(&completion(text), &row).is_err());
+        assert!(parse(&completion(text), &row, false).is_err());
     }
     let mut result: Value = serde_json::from_slice(&completion(r#"{"claims":[]}"#)).unwrap();
     result["choices"][0]["finish_reason"] = json!("length");
-    assert!(parse(&serde_json::to_vec(&result).unwrap(), &row).is_err());
+    assert!(parse(&serde_json::to_vec(&result).unwrap(), &row, false).is_err());
 }
 
 #[test]
@@ -298,4 +302,58 @@ async fn altered_delta_never_reaches_transport() {
         server.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn explicit_causes_need_three_supported_selections_and_the_right_direction() {
+    let source = "Le câble casse. La grue cale. La grue cale parce que le câble casse.";
+    let assertion =
+        |n| json!({"quote":n,"kind":"observation","status":"confirmed","group":null,"entities":[]});
+    let edge = json!({"cause":1,"effect":2,"proof":3});
+    let mut batch = json!({"claims":[assertion(3),assertion(2),assertion(1)],"causes":[edge]});
+    let check = |data: &Value, body: &str| {
+        parse(
+            &completion(&data.to_string()),
+            &evidence(body, Speaker::User),
+            true,
+        )
+    };
+    let facts = check(&batch, source).unwrap();
+    assert_eq!(
+        facts[2].causal,
+        Some((facts[0].span.clone(), facts[1].span.clone()))
+    );
+    let bytes = completion(&batch.to_string());
+    assert!(parse(&bytes, &evidence(source, Speaker::User), false).is_err());
+    assert!(parse(&bytes, &evidence(source, Speaker::AssistantFinal), true).is_err());
+    for text in [
+        "Le câble casse. La grue cale. La grue cale après la rupture du câble.",
+        "Le câble casse. La grue cale. La grue cale parce que le vent souffle.",
+        "Le câble casse. La grue cale. La grue cale peut-être parce que le câble casse.",
+        "Le câble casse. La grue cale. La grue cale parce que le câble casse ?",
+    ] {
+        assert!(check(&batch, text).is_err(), "{text}")
+    }
+    for bad in [
+        json!({"cause":2,"effect":1,"proof":3}),
+        json!({"cause":1,"effect":1,"proof":3}),
+        json!({"cause":1,"effect":2,"proof":4}),
+    ] {
+        let mut fabricated = batch.clone();
+        fabricated["causes"] = json!([bad]);
+        assert!(check(&fabricated, source).is_err());
+    }
+    for i in 0..3 {
+        let mut tentative = batch.clone();
+        tentative["claims"][i]["status"] = json!("proposed");
+        assert!(check(&tentative, source).is_err());
+        let mut missing = batch.clone();
+        missing["claims"].as_array_mut().unwrap().remove(i);
+        assert!(check(&missing, source).is_err());
+    }
+    batch["causes"] = json!([]);
+    assert!(check(&batch, source)
+        .unwrap()
+        .iter()
+        .all(|c| c.causal.is_none()));
 }

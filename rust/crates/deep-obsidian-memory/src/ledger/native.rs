@@ -251,6 +251,7 @@ fn project(
     model: &str,
 ) -> Result<()> {
     let source = &row.source;
+    let mut ids = Vec::with_capacity(claims.len());
     for (i, claim) in claims.iter().enumerate() {
         let span = claim.span.clone();
         let quote = row.text.get(span.clone()).ok_or(Error::Invalid)?;
@@ -282,6 +283,7 @@ fn project(
                 params![id, super::digest(&normalized)],
             )?;
         }
+        ids.push(id);
         entities::index(db, id, claim, quote)?;
         for label in &claim.entities {
             let name = label
@@ -292,6 +294,23 @@ fn project(
             db.execute(
                 "INSERT OR IGNORE INTO mentions(assertion,name,label) VALUES(?,?,?)",
                 params![id, name, label],
+            )?;
+        }
+    }
+    // Forward references are possible. Resolve only inside this transaction
+    // and this approved revision, after all selected spans have IDs.
+    for (claim, proof) in claims.iter().zip(&ids) {
+        if let Some((cause, effect)) = &claim.causal {
+            let local = |span: &std::ops::Range<usize>| {
+                claims
+                    .iter()
+                    .position(|c| &c.span == span)
+                    .map(|i| ids[i])
+                    .ok_or(Error::Invalid)
+            };
+            db.execute(
+                "INSERT INTO causal_edges(proof,cause,effect) VALUES(?,?,?)",
+                params![proof, local(cause)?, local(effect)?],
             )?;
         }
     }

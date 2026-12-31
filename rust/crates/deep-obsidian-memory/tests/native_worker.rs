@@ -299,3 +299,96 @@ async fn alias_visibility_tracks_time_author_ambiguity_and_physical_erasure() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+#[tokio::test]
+async fn causal_edge_and_both_endpoints_share_validity_and_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = VaultId("common".into());
+    let body="La batterie chauffe. Le capteur redémarre. Le capteur redémarre parce que la batterie chauffe.";
+    let unit =
+        |k| json!({"quote":k,"kind":"observation","status":"confirmed","group":null,"entities":[]});
+    let batch =
+        json!({"claims":[unit(1),unit(2),unit(3)],"causes":[{"cause":1,"effect":2,"proof":3}]});
+    let model = Model::spawn(vec![batch.to_string()]);
+    let extractor = OpenAiExtractor::new(&model.url, "synthetic")
+        .unwrap()
+        .with_causal_links();
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let mut entry = segment(&vault, 8);
+    entry.excerpt = Approved::select(body, 0..body.len(), &[]).unwrap();
+    let ticket = store
+        .retain_dated(
+            "a",
+            entry,
+            Some("kiosk"),
+            Validity {
+                from: Some(40),
+                until: Some(80),
+            },
+            permit,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .work_one(&vault, "a", &extractor, permit)
+            .await
+            .unwrap(),
+        Outcome::Indexed(3)
+    );
+    let numbered = body
+        .split_inclusive('.')
+        .enumerate()
+        .map(|(i, part)| {
+            if i == 0 {
+                part.to_owned()
+            } else {
+                format!("{}. {}", i + 1, part.trim())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    model.assert_delta("user", &numbered);
+    model.close();
+    drop(store);
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let lookup = |valid_at| Query {
+        query: "batterie capteur".into(),
+        ..query(valid_at)
+    };
+    for t in [39, 80] {
+        assert!(store
+            .recall(&vault, &lookup(t), 12)
+            .await
+            .unwrap()
+            .facts
+            .is_empty());
+    }
+    let facts = store.recall(&vault, &lookup(40), 12).await.unwrap().facts;
+    assert_eq!(facts.len(), 3);
+    let proof = facts.iter().find(|f| f.causal_link.is_some()).unwrap();
+    assert_eq!(proof.sources, [ticket.clone()]);
+    let mut earlier = lookup(40);
+    earlier.known_at = proof.time.recorded_at - 1;
+    assert!(store
+        .recall(&vault, &earlier, 12)
+        .await
+        .unwrap()
+        .facts
+        .is_empty());
+    let db = rusqlite::Connection::open(dir.path().join("memory.sqlite")).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM causal_edges", [], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    store.forget(&vault, "a", &ticket, permit).unwrap();
+    assert_eq!(count(), 0);
+    assert!(store
+        .recall(&vault, &lookup(40), 12)
+        .await
+        .unwrap()
+        .facts
+        .is_empty());
+}

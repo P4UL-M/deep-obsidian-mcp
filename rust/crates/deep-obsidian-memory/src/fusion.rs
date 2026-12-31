@@ -201,6 +201,7 @@ mod tests {
                 value: value.into(),
                 status: Status::Confirmed,
                 by: "operator".into(),
+                causal_link: None,
                 alias_evidence: None,
                 sources: vec![Source {
                     source_id: id.into(),

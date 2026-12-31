@@ -66,6 +66,15 @@ pub struct AliasEvidence {
     pub time: Timeline,
 }
 
+/// A user's explicit attribution, scoped to this fact's own source and
+/// revision. Both IDs address selected assertions, never generated text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CausalLink {
+    pub cause_id: String,
+    pub effect_id: String,
+}
+
 /// A validated assertion. Providers cannot attach note data.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,6 +88,8 @@ pub struct Fact {
     pub sources: Vec<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_evidence: Option<AliasEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_link: Option<CausalLink>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

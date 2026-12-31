@@ -770,3 +770,137 @@ async fn explicit_alias_requires_a_live_receipt_in_the_same_profile() {
     http.stop().await;
     model.close();
 }
+
+const CAUSAL: &str =
+    "The fuse blew. The conveyor stopped. The conveyor stopped because the fuse blew.";
+const SEQUENCE: &str = "La sirène retentit. La porte se ferme ensuite.";
+
+#[tokio::test]
+async fn causal_receipts_through_authenticated_mcp() {
+    let claim = |n: usize| json!({"quote":n,"kind":"observation","status":"confirmed","group":null,"entities":[]});
+    let linked =
+        json!({"claims":[claim(1),claim(2),claim(3)],"causes":[{"cause":1,"effect":2,"proof":3}]})
+            .to_string();
+    let sequence = json!({"claims":[claim(1),claim(2)],"causes":[]}).to_string();
+    let model = Model::spawn(vec![linked, sequence.clone(), sequence]);
+    causal_probe(OpenAiExtractor::new(&model.url, "synthetic").unwrap()).await;
+    for text in [CAUSAL, SEQUENCE, SEQUENCE] {
+        let numbered = text
+            .split_inclusive('.')
+            .enumerate()
+            .map(|(i, part)| format!("{}. {}", i + 1, part.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.assert_delta("user", numbered.strip_prefix("1. ").unwrap());
+    }
+    model.close();
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated synthetic loopback extractor with causal schema"]
+async fn live_causal_receipts_through_authenticated_mcp() {
+    let endpoint = std::env::var("MEMORY_TRIAL_MODEL_URL").unwrap();
+    let name = std::env::var("MEMORY_TRIAL_MODEL_NAME").unwrap();
+    causal_probe(OpenAiExtractor::new(&endpoint, &name).unwrap()).await;
+}
+
+async fn causal_probe(extractor: OpenAiExtractor) {
+    let fixture = Fixture::new(Role::Reader).await;
+    let control = fixture.state.control.as_ref().unwrap();
+    let owner = control.create_session(&fixture.paul, 180).unwrap();
+    let reader = control.create_session(&fixture.laura, 180).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let http = Http::start(
+        fixture
+            .state
+            .clone()
+            .with_memory_sandbox(dir.path(), BINDINGS, extractor.with_causal_links(), None)
+            .unwrap(),
+    )
+    .await;
+    let mut parent = Value::Null;
+    for (i, (key, text)) in [
+        ("report", CAUSAL),
+        ("clock", SEQUENCE),
+        ("report", SEQUENCE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = json!({"destination":"shared","messageId":key,"text":text});
+        if i == 2 {
+            args["parent"] = parent.clone()
+        }
+        let result = http.call(&owner, "capture", args).await;
+        let receipt = structured(&result)["source"].clone();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let r = http
+                    .call(&owner, "memory_status", json!({"destination":"shared"}))
+                    .await;
+                let state = structured(&r);
+                assert_eq!(state["exhausted"], 0, "projection refused");
+                if state["leased"] == 0 && state["queued"] == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reply = http
+            .call(
+                &reader,
+                "recall",
+                json!({"query":"fuse conveyor sirène porte"}),
+            )
+            .await;
+        let hits = structured(&reply)["facts"].as_array().unwrap();
+        let local: Vec<_> = hits
+            .iter()
+            .filter(|h| h["sources"] == json!([receipt]))
+            .collect();
+        assert_eq!(local.len(), if i == 0 { 3 } else { 2 }, "{hits:?}");
+        for hit in &local {
+            assert_eq!(hit["by"], "user");
+            assert_eq!(hit["status"], "confirmed");
+            assert!(text.contains(hit["value"].as_str().unwrap()));
+        }
+        let edges: Vec<_> = local
+            .iter()
+            .filter(|h| h.get("causalLink").is_some())
+            .collect();
+        if i == 0 {
+            parent = receipt;
+            assert_eq!(edges.len(), 1, "{hits:?}");
+            let proof = edges[0];
+            assert_eq!(
+                proof["value"],
+                "The conveyor stopped because the fuse blew."
+            );
+            for (key, span) in [
+                ("causeId", "The fuse blew."),
+                ("effectId", "The conveyor stopped."),
+            ] {
+                assert!(local
+                    .iter()
+                    .any(|h| h["id"] == proof["causalLink"][key] && h["value"] == span));
+            }
+            control.revoke("laura", "shared").unwrap();
+            let denied = http.call(&reader, "recall", json!({"query":"fuse"})).await;
+            assert_eq!(structured(&denied)["facts"], json!([]));
+            control
+                .grant("laura", "shared", Role::Reader, &["shared".into()])
+                .unwrap();
+        } else {
+            assert!(edges.is_empty());
+            if i == 2 {
+                let r = http
+                    .call(&reader, "recall", json!({"query":"conveyor"}))
+                    .await;
+                assert_eq!(structured(&r)["facts"], json!([]));
+            }
+        }
+    }
+    http.stop().await;
+}

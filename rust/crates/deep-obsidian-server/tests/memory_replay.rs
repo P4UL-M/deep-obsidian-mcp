@@ -58,6 +58,7 @@ impl FactProvider for Frozen {
                 value: "Release on Monday".into(),
                 status: Status::Confirmed,
                 by: "lead".into(),
+                causal_link: None,
                 alias_evidence: None,
                 sources: vec![Source {
                     source_id: "t2".into(),
