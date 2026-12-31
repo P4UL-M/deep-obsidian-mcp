@@ -258,9 +258,16 @@ async fn wire_contains_exactly_one_delta_and_no_ledger_identity() {
     assert_eq!(result.unwrap().len(), 1);
     assert_eq!(request["model"], "chosen-local-model");
     assert_eq!(request["messages"].as_array().unwrap().len(), 2);
-    let data: Value =
-        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(data, json!({"speaker":"user","text":FIXTURE}));
+    let numbered = super::validate::sentences(FIXTURE)
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}. {line}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        request["messages"][1]["content"],
+        format!("user: {numbered}")
+    );
     assert!(!request.to_string().contains("internal-"));
 }
 

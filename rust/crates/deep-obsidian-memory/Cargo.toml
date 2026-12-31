@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+reqwest.workspace = true
 futures-util.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
@@ -14,9 +15,11 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
 tempfile = "3"
+
+[[bin]]
+name = "memory-trial"
+path = "src/bin/memory-trial.rs"
 
 [[example]]
 name = "synthetic_capture"

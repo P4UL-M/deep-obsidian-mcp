@@ -7,18 +7,49 @@ use std::ops::Range;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
-    claims: Vec<Candidate>,
+    claims: Vec<Selection>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Candidate {
-    quote: String,
+struct Selection {
+    quote: Citation,
     kind: Kind,
     status: Status,
     #[serde(deserialize_with = "Option::deserialize")]
     group: Option<usize>,
     entities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Citation {
+    Literal(String),
+    Sentence(usize),
+}
+
+/// Keep tentative sentence boundaries conservative. A selected slice is
+/// subject to exactly the same attribution and context checks as a quote.
+pub(super) fn sentences(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if c == '\n'
+            || (matches!(c, '.' | '!' | '?' | ';') && text[end..].starts_with(char::is_whitespace))
+        {
+            let unit = text[start..end].trim();
+            if !unit.is_empty() {
+                result.push(unit);
+            }
+            start = end;
+        }
+    }
+    let rest = text[start..].trim();
+    if !rest.is_empty() {
+        result.push(rest);
+    }
+    result
 }
 
 // Require literal word boundaries, not a normalized alias or a substring of
@@ -72,8 +103,8 @@ fn citation(text: &str, quote: &str) -> Option<Range<usize>> {
     Some(at..end)
 }
 
-fn admissible(candidate: &Candidate, speaker: Speaker) -> bool {
-    let lower = candidate.quote.to_lowercase().replace('’', "'");
+fn admissible(candidate: &Selection, quote: &str, speaker: Speaker) -> bool {
+    let lower = quote.to_lowercase().replace('’', "'");
     let (label, body) = lower
         .split_once(':')
         .map_or(("", lower.as_str()), |(key, rest)| {
@@ -144,7 +175,11 @@ fn admissible(candidate: &Candidate, speaker: Speaker) -> bool {
     }
     match candidate.kind {
         Kind::Preference => !observation && !proposal && !matches!(label, "decision" | "décision"),
-        Kind::Observation => observation && !proposal,
+        Kind::Observation => {
+            !starts(&["launch ", "release ", "deploy ", "lancer ", "déployer "])
+                && !proposal
+                && !matches!(label, "decision" | "décision" | "preference" | "préférence")
+        }
         Kind::Decision => {
             !observation
                 && !matches!(label, "preference" | "préférence")
@@ -190,17 +225,24 @@ pub(super) fn claims(json: &str, evidence: &Evidence) -> Result<Vec<Claim>, Unav
         return Err(Unavailable);
     }
     let mut claims = Vec::new();
+    let units = sentences(text);
     for c in batch.claims {
-        let span = citation(&evidence.text, &c.quote).ok_or(Unavailable)?;
-        if !evidence.verifies(span.clone(), &c.quote)
-            || !admissible(&c, evidence.speaker)
+        let quote = match &c.quote {
+            Citation::Literal(value) => value.as_str(),
+            Citation::Sentence(n) => *units
+                .get(n.checked_sub(1).ok_or(Unavailable)?)
+                .ok_or(Unavailable)?,
+        };
+        let span = citation(&evidence.text, quote).ok_or(Unavailable)?;
+        if !evidence.verifies(span.clone(), quote)
+            || !admissible(&c, quote, evidence.speaker)
             || (c.status == Status::Disputed) != c.group.is_some()
             || matches!(c.status, Status::Retracted)
             || c.entities.len() > 8
             || c.entities
                 .iter()
                 .enumerate()
-                .any(|(i, name)| !named(&c.quote, name) || c.entities[..i].contains(name))
+                .any(|(i, name)| !named(quote, name) || c.entities[..i].contains(name))
         {
             return Err(Unavailable);
         }

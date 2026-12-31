@@ -58,6 +58,18 @@ async fn visible(memory: &NativeMemory, access: &Audience<'_>, expected: &[(&str
 
 #[tokio::test]
 async fn native_contributions_follow_live_grants_and_the_delegated_audience() {
+    exercise(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated synthetic loopback extraction model"]
+async fn live_model_under_server_grants() {
+    let url = std::env::var("MEMORY_TRIAL_MODEL_URL").unwrap();
+    let name = std::env::var("MEMORY_TRIAL_MODEL_NAME").unwrap();
+    exercise(Some(OpenAiExtractor::new(&url, &name).unwrap())).await;
+}
+
+async fn exercise(live: Option<OpenAiExtractor>) {
     let fixture = Fixture::new(Role::Reader).await;
     let profiles = Profiles::bind(&fixture.state, BINDINGS).unwrap();
     let paul = fixture.as_paul();
@@ -99,8 +111,10 @@ async fn native_contributions_follow_live_grants_and_the_delegated_audience() {
             .to_string()
         })
         .collect();
-    let model = Model::spawn(responses);
-    let extractor = OpenAiExtractor::new(&model.url, "fixture").unwrap();
+    let fixture_model = live.is_none().then(|| Model::spawn(responses));
+    let extractor = live.unwrap_or_else(|| {
+        OpenAiExtractor::new(&fixture_model.as_ref().unwrap().url, "fixture").unwrap()
+    });
 
     // A reader cannot publish. A delegated task cannot publish to its author's
     // private vault. Reusing an opaque key in another vault is intentional.
@@ -112,12 +126,16 @@ async fn native_contributions_follow_live_grants_and_the_delegated_audience() {
     }
     for (actor, vault, quote) in approved {
         capture(&memory, actor, vault, 1, quote).unwrap();
-        model.assert_idle();
+        if let Some(model) = &fixture_model {
+            model.assert_idle();
+        }
         memory
             .work_one(vault, principal(actor), &extractor, permit(actor))
             .await
             .unwrap();
-        model.assert_delta("user", quote);
+        if let Some(model) = &fixture_model {
+            model.assert_delta("user", quote);
+        }
     }
     let private_a = ("v1", "Launch on Friday");
     let private_b = ("v2", "Launch on Sunday");
@@ -144,5 +162,7 @@ async fn native_contributions_follow_live_grants_and_the_delegated_audience() {
     visible(&memory, &member, &[private_b]).await;
     visible(&memory, &task, &[]).await;
     visible(&memory, &author, &[private_a, common]).await;
-    model.close();
+    if let Some(model) = fixture_model {
+        model.close();
+    }
 }

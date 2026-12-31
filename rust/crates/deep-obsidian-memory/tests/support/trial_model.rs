@@ -109,7 +109,12 @@ fn read_delta(socket: &TcpStream) -> Value {
     let messages = request["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1]["role"], "user");
-    serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap()
+    let (speaker, text) = messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .split_once(": 1. ")
+        .unwrap();
+    json!({"speaker":speaker,"text":text})
 }
 
 fn respond(mut socket: TcpStream, body: &str) {

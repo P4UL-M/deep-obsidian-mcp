@@ -15,7 +15,7 @@ use trial_model::Model;
 
 const FRIDAY: &str = "Decision: Launch on Friday.";
 const MONDAY: &str = "Décision : lancement lundi.";
-const SUNDAY: &str = "Decision: Launch on Sunday.";
+const SUNDAY: &str = "I propose Launch on Sunday.";
 
 fn claim(quote: &str, status: &str, entity: &str) -> String {
     json!({"claims":[{
@@ -25,7 +25,7 @@ fn claim(quote: &str, status: &str, entity: &str) -> String {
 }
 
 fn friday() -> String {
-    claim("Launch on Friday", "confirmed", "Launch")
+    claim(FRIDAY, "confirmed", "Launch")
 }
 
 struct Session {
@@ -119,7 +119,7 @@ fn decision() -> Value {
 #[test]
 fn correction_replaces_the_decision_and_forget_blocks_both_replays() {
     trial(
-        vec![friday(), claim("lancement lundi", "confirmed", "lancement")],
+        vec![friday(), claim(MONDAY, "confirmed", "lancement")],
         |cli| {
             let original = cli.accepted(&decision());
             assert!(cli.recall("launch").is_empty());
@@ -168,27 +168,24 @@ fn correction_replaces_the_decision_and_forget_blocks_both_replays() {
 
 #[test]
 fn the_assistants_proposal_never_becomes_a_user_decision() {
-    trial(
-        vec![claim("Launch on Sunday", "proposed", "Launch"), friday()],
-        |cli| {
-            let suggestion = cli.accepted(&json!({
-                "op":"retain","id":"m2","speaker":"assistant_final","text":SUNDAY
-            }));
-            cli.drain("assistant_final", SUNDAY, true);
-            let lead = cli.accepted(&decision());
-            cli.drain("user", FRIDAY, true);
-            let hits = cli.recall("launch");
-            assert_eq!(hits.len(), 2);
-            let proposal = hits.iter().find(|f| f.value.contains("Sunday")).unwrap();
-            assert_eq!(proposal.status, Status::Proposed);
-            assert_eq!(proposal.by, "assistant_final");
-            assert_eq!(proposal.sources, [suggestion]);
-            let confirmed = hits.iter().find(|f| f.value.contains("Friday")).unwrap();
-            assert_eq!(confirmed.status, Status::Confirmed);
-            assert_eq!(confirmed.by, "user");
-            assert_eq!(confirmed.sources, [lead]);
-        },
-    );
+    trial(vec![claim(SUNDAY, "proposed", "Launch"), friday()], |cli| {
+        let suggestion = cli.accepted(&json!({
+            "op":"retain","id":"m2","speaker":"assistant_final","text":SUNDAY
+        }));
+        cli.drain("assistant_final", SUNDAY, true);
+        let lead = cli.accepted(&decision());
+        cli.drain("user", FRIDAY, true);
+        let hits = cli.recall("launch");
+        assert_eq!(hits.len(), 2);
+        let proposal = hits.iter().find(|f| f.value.contains("Sunday")).unwrap();
+        assert_eq!(proposal.status, Status::Proposed);
+        assert_eq!(proposal.by, "assistant_final");
+        assert_eq!(proposal.sources, [suggestion]);
+        let confirmed = hits.iter().find(|f| f.value.contains("Friday")).unwrap();
+        assert_eq!(confirmed.status, Status::Confirmed);
+        assert_eq!(confirmed.by, "user");
+        assert_eq!(confirmed.sources, [lead]);
+    });
     trial(vec![], |fresh| assert!(fresh.recall("launch").is_empty()));
 }
 
@@ -254,7 +251,7 @@ fn malformed_output_is_retryable_and_the_model_cannot_promote_an_assistant() {
         vec![
             "{SYNTHETIC_MARKER".into(),
             friday(),
-            claim("Launch on Sunday", "confirmed", "Launch"),
+            claim(SUNDAY, "confirmed", "Launch"),
         ],
         |cli| {
             let source = cli.accepted(&decision());
