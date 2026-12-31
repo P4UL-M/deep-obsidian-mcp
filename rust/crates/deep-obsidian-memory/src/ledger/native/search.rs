@@ -1,6 +1,6 @@
 use super::NativeMemory;
 use crate::{
-    fusion::{rank, Candidate},
+    fusion::{rank_window, Candidate},
     ledger::{evidence, Error, Result},
     matcher::Matcher,
     Fact, FactProvider, Page, Query, Source, Timeline, Unavailable, VaultId,
@@ -179,7 +179,7 @@ fn search(
             .collect::<BTreeSet<_>>()
             .len();
     }
-    let facts = rank(&query.query, vector, candidates);
+    let facts = rank_window(&query.query, vector, candidates, !partial);
     // Consolidate identical, independently evidenced preferences within the
     // same authorized project and speaker. Corrections/erasure remove support
     // automatically because contributors are selected from this snapshot.

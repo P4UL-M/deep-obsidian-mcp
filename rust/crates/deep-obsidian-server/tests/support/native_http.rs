@@ -1,14 +1,12 @@
 //! Synthetic POSTs through the service router, including the control-session
 //! middleware. No real vault, persistent service or client history is used.
-#[path = "../../../deep-obsidian-memory/tests/support/trial_model.rs"]
-mod trial_model;
 
 use super::{denied, structured, AppState, Fixture, Role};
+use crate::trial_model::Model;
 use deep_obsidian_memory::{OpenAiExtractor, Source};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
 use std::time::Duration;
-use trial_model::Model;
 
 const BINDINGS: &[(&str, &str)] = &[("paul", "v1"), ("laura", "v2"), ("shared", "v3")];
 const PRIVATE: &str = "Decision: Launch on Friday";
@@ -434,4 +432,213 @@ async fn unpublished_delta_survives_restart_and_rechecks_its_contributor() {
     model.assert_delta("user", &format!("{SHARED}.\n2. Did it ship?"));
     blocked.stop().await;
     model.close();
+}
+
+/// Fixed bilingual probes, labelled without model judging or retries.
+#[tokio::test]
+#[ignore = "requires explicit synthetic loopback models"]
+async fn held_out_bilingual_receipts() {
+    let fixture = Fixture::new(Role::Editor).await;
+    let control = fixture.state.control.as_ref().unwrap();
+    let owner = control.create_session(&fixture.paul, 180).unwrap();
+    let member = control.create_session(&fixture.laura, 180).unwrap();
+    let url = std::env::var("MEMORY_TRIAL_MODEL_URL").unwrap();
+    let name = std::env::var("MEMORY_TRIAL_MODEL_NAME").unwrap();
+    let encoder = std::env::var("MEMORY_TRIAL_EMBEDDINGS_URL")
+        .ok()
+        .map(|url| {
+            deep_obsidian_memory::Encoder::new(
+                &url,
+                &std::env::var("MEMORY_TRIAL_EMBEDDINGS_NAME").unwrap(),
+            )
+            .unwrap()
+        });
+
+    let dir = tempfile::tempdir().unwrap();
+    let extractor = OpenAiExtractor::new(&url, &name).unwrap();
+    let http = Http::start(
+        fixture
+            .state
+            .clone()
+            .with_memory_sandbox(dir.path(), BINDINGS, extractor, encoder)
+            .unwrap(),
+    )
+    .await;
+    let shared = BINDINGS[2].0;
+    let private = BINDINGS[0].0;
+    // The alias is literal. There is no asserted causal edge between the events.
+    let turns = [
+        (
+            "alias",
+            "Le robot Brume est aussi appelé Nimbus.",
+            "Brume",
+            "What is the other name of the robot?",
+            "confirmed",
+        ),
+        (
+            "proposal",
+            "I propose Wednesday for the Nimbus calibration.",
+            "Wednesday",
+            "Quel jour est suggéré pour le réglage du robot ?",
+            "proposed",
+        ),
+        (
+            "date",
+            "Correction: Nimbus calibration is on Sunday.",
+            "Sunday",
+            "Which weekday is now agreed for calibration?",
+            "confirmed",
+        ),
+        (
+            "event",
+            "Le compteur Silex a redémarré à midi.",
+            "Silex",
+            "Which meter restarted at noon?",
+            "confirmed",
+        ),
+        (
+            "later",
+            "The workshop lights went out an hour later.",
+            "workshop",
+            "Quand l’éclairage de l’atelier s’est-il éteint ?",
+            "confirmed",
+        ),
+        (
+            "habit",
+            "Je préfère voyager en train de nuit.",
+            "voyager",
+            "What mode of overnight transport do I prefer?",
+            "confirmed",
+        ),
+    ];
+    let mut receipts = vec![];
+    for (i, (key, text, _, _, _)) in turns.iter().enumerate() {
+        let actor = if i == 2 { &member } else { &owner };
+        let reply = http
+            .call(
+                actor,
+                "capture",
+                json!({"destination":shared,"messageId":key,"text":text}),
+            )
+            .await;
+        receipts.push(structured(&reply)["source"].clone());
+    }
+    let hidden = http
+        .call(
+            &owner,
+            "capture",
+            json!({
+                "destination": private,
+                "messageId": "separate",
+                "text": "Decision: Nimbus calibration is on Saturday."
+            }),
+        )
+        .await;
+    let excluded = structured(&hidden)["source"].clone();
+    assert!(excluded.is_object());
+    tokio::time::timeout(Duration::from_secs(85), async {
+        loop {
+            let mut active = false;
+            for (who, mount) in [(&owner, shared), (&member, shared), (&owner, private)] {
+                let reply = http
+                    .call(who, "memory_status", json!({"destination":mount}))
+                    .await;
+                let state = structured(&reply);
+                active |= state["queued"] != 0 || state["leased"] != 0;
+            }
+            if !active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // First prove that the private competitor is indexed and retrievable.
+    // The test reader has just one grant and never contributed evidence.
+    let proof = http
+        .call(&owner, "recall", json!({"query":"Saturday"}))
+        .await;
+    assert!(structured(&proof)["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["sources"] == json!([excluded])
+            && f["value"]
+                .as_str()
+                .is_some_and(|text| text.contains("Saturday"))));
+    control
+        .grant("outsider", shared, Role::Reader, &["shared".into()])
+        .unwrap();
+    let reader = control.create_session(&fixture.outsider, 180).unwrap();
+    let check = http
+        .call(&reader, "recall", json!({"query":"Saturday"}))
+        .await;
+    assert!(!structured(&check).to_string().contains("Saturday"));
+    assert!(!structured(&check)
+        .to_string()
+        .contains(excluded["sourceId"].as_str().unwrap()));
+    let mut top = 0;
+    let mut extracted = 0;
+    let mut attributed = 0;
+    for (index, (key, span, exact, question, status)) in turns.into_iter().enumerate() {
+        let mut ranks = [None; 2];
+        let mut observed = None;
+        for (i, q) in [exact, question].iter().enumerate() {
+            let reply = http.call(&reader, "recall", json!({"query":q})).await;
+            let data = structured(&reply);
+            assert_eq!(data["partial"], false);
+            for (n, item) in data["facts"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(item["vaultId"], BINDINGS[2].1);
+                assert!(!item.to_string().contains("Saturday"));
+                let citations = item["sources"].as_array().unwrap();
+                assert!(!citations.contains(&excluded));
+                for source in citations {
+                    let j = receipts
+                        .iter()
+                        .position(|v| v == source)
+                        .expect("unauthorized or invented receipt");
+                    let value = item["value"].as_str().unwrap();
+                    assert!(
+                        turns[j].1.contains(value) && !value.is_empty(),
+                        "invented value or causal edge"
+                    );
+                }
+                if citations.contains(&receipts[index])
+                    && span.trim_end_matches('.')
+                        == item["value"].as_str().unwrap().trim_end_matches('.')
+                {
+                    observed = Some((item["status"].clone(), item["by"].clone()));
+                    ranks[i] = Some(n + 1);
+                }
+            }
+        }
+        let credited = observed
+            .as_ref()
+            .is_some_and(|(label, by)| label == status && by == "user");
+        extracted += usize::from(ranks[0].is_some());
+        attributed += usize::from(credited);
+        top += usize::from(credited && ranks[1] == Some(1));
+        eprintln!(
+            "probe {key} direct={:?} paraphrase={:?} projected={observed:?}",
+            ranks[0], ranks[1]
+        );
+    }
+    let response = http
+        .call(
+            &reader,
+            "recall",
+            json!({"query":"Why did the workshop lights go out?"}),
+        )
+        .await;
+    for hit in structured(&response)["facts"].as_array().unwrap() {
+        assert!(turns
+            .iter()
+            .any(|row| row.1.contains(hit["value"].as_str().unwrap())));
+        assert!(hit.get("cause").is_none());
+    }
+    eprintln!("authorized exact receipt {extracted}/6, role and status {attributed}/6, verified paraphrases at rank one {top}/6");
+    http.stop().await;
+    assert_eq!(extracted, 6);
+    assert_eq!(attributed, 6);
 }

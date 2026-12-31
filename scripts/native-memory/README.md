@@ -100,3 +100,37 @@ indexed an administrative sentence about correcting the date and treated
 a short unqualified schedule as a proposal. These queries are now development
 data. Use a fresh independent set before changing thresholds or declaring
 generalization. Results from other engines are outside this run.
+
+## Follow-up through authenticated MCP
+
+With the same local models, replaying the seven development questions after
+the ranking change yielded 7/7 direct and 6/7 paraphrased first results.
+The maintenance window question returned no fact. Median paraphrase recall
+was 37 ms over 15 calls. The correction, erasure, unrelated receipt and
+unknown-query checks passed. These seven questions informed calibration.
+
+Within each authorized profile the usual cosine threshold is 0.50. A complete
+scan with at least three comparable vectors can admit just its best result
+below that threshold if it scores at least 0.40 and beats the next by 0.12.
+The thresholds depend on the embedding model.
+
+For the independent synthetic HTTP exercise, export the four loopback
+settings above and run from the repository root.
+
+```sh
+cargo test --locked -p deep-obsidian-server --test multiuser \
+  native_http::held_out_bilingual_receipts -- --ignored --nocapture
+```
+
+The six questions and expected receipts were fixed before testing the rule.
+Direct lookups recovered all six excerpts with their expected role, status
+and receipt. Paraphrases ranked five first both before and after the change.
+The French question about a proposed weekday missed the English proposal.
+The later confirmed date from a second contributor was found. The two dates
+are separate receipts. The test checks the user role, without resolving
+personal identities. The alias appears literally in the source.
+
+The owner retrieved a competing private date. A reader with only the shared
+grant saw neither that date nor its receipt. Returned excerpts about two
+successive events stayed grounded in their sources. This checks the facts
+exposed by MCP and leaves internal causal reasoning unevaluated.
