@@ -25,6 +25,8 @@ mod mutation_gate;
 mod memory_access;
 #[path = "support/native_http.rs"]
 mod native_http;
+#[path = "../../deep-obsidian-memory/tests/support/trial_model.rs"]
+mod trial_model;
 
 struct Fixture {
     base: PathBuf,

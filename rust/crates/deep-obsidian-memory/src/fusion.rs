@@ -31,7 +31,7 @@ fn cosine(left: &[f32], right: &[f32]) -> Option<f64> {
         b += y * y;
     }
     let similarity = dot / (a * b).sqrt();
-    (similarity.is_finite() && similarity >= 0.5).then(|| similarity.min(1.0))
+    similarity.is_finite().then(|| similarity.clamp(-1., 1.))
 }
 
 // Weighted reciprocal rank fusion. A tie occupies one rank, independently
@@ -57,17 +57,63 @@ fn vote<K: Ord>(
     }
 }
 
-pub(crate) fn rank(query: &str, vector: Option<&[f32]>, rows: Vec<Candidate>) -> Vec<Fact> {
+// Within one authorized profile, allow one weaker paraphrase only when
+// it clearly separates from the runner-up. Count weak and tied competitors
+// before admission. Sparse snapshots and truncated scans keep the strict floor.
+const DIRECT: f64 = 0.5;
+fn vector_floor(scores: &[Option<f64>]) -> f64 {
+    let mut best = f64::NEG_INFINITY;
+    let mut second = best;
+    if scores.len() < 3 || scores.iter().any(Option::is_none) {
+        return DIRECT;
+    }
+    for &score in scores.iter().flatten() {
+        if score > best {
+            second = best;
+            best = score;
+        } else if score > second {
+            second = score;
+        }
+    }
+    if best >= 0.40 && best - second >= 0.12 {
+        best.min(DIRECT)
+    } else {
+        DIRECT
+    }
+}
+
+#[cfg(test)]
+fn rank(query: &str, vector: Option<&[f32]>, rows: Vec<Candidate>) -> Vec<Fact> {
+    rank_window(query, vector, rows, true)
+}
+
+pub(crate) fn rank_window(
+    query: &str,
+    vector: Option<&[f32]>,
+    rows: Vec<Candidate>,
+    complete: bool,
+) -> Vec<Fact> {
     let matcher = Matcher::new(query);
     let mut eligible = vec![];
-    for candidate in rows {
+    let scores: Vec<_> = rows
+        .iter()
+        .map(|candidate| {
+            vector
+                .zip(candidate.vector.as_deref())
+                .and_then(|(q, v)| cosine(q, v))
+        })
+        .collect();
+    let floor = if complete {
+        vector_floor(&scores)
+    } else {
+        DIRECT
+    };
+    for (candidate, similarity) in rows.into_iter().zip(scores) {
         let lexical = matcher.score(&candidate.fact.value);
         if lexical.is_none() && !matcher.allows_expansion() {
             continue;
         }
-        let semantic = vector
-            .zip(candidate.vector.as_deref())
-            .and_then(|(q, v)| cosine(q, v));
+        let semantic = similarity.filter(|s| *s >= floor);
         if lexical.is_none() && semantic.is_none() && candidate.graph < 2 {
             continue;
         }
@@ -159,6 +205,41 @@ mod tests {
 
     fn ids(hits: Vec<Fact>) -> Vec<String> {
         hits.into_iter().map(|f| f.id).collect()
+    }
+
+    #[test]
+    fn only_a_clear_in_profile_leader_can_cross_the_semantic_floor() {
+        for (scores, expected) in [
+            (vec![Some(0.44), Some(0.19), Some(0.11)], 0.44),
+            (vec![Some(0.44), Some(0.43), Some(0.01)], DIRECT),
+            (vec![Some(0.44), Some(0.44), Some(0.01)], DIRECT),
+            (vec![Some(0.49), Some(0.22)], DIRECT),
+            (vec![Some(0.49), None, Some(0.02)], DIRECT),
+            (vec![Some(0.28), Some(0.11), Some(0.02)], DIRECT),
+            (vec![Some(0.75), Some(0.62), Some(0.44)], DIRECT),
+        ] {
+            assert_eq!(vector_floor(&scores), expected);
+        }
+    }
+
+    #[test]
+    fn bounded_semantic_rescue_needs_a_full_snapshot_and_cannot_override_a_code() {
+        let cases = || {
+            [("a", 0.45f32), ("b", 0.18), ("c", 0.04)]
+                .into_iter()
+                .map(|(id, similarity)| {
+                    let mut candidate = row(id, "unrelated");
+                    candidate.vector =
+                        Some(vec![similarity, (1. - similarity * similarity).sqrt()]);
+                    candidate
+                })
+                .collect()
+        };
+        let axis = Some(&[1., 0.][..]);
+        assert_eq!(ids(rank_window("orchard", axis, cases(), true)), ["a"]);
+        assert!(rank_window("orchard", axis, cases(), false).is_empty());
+        assert!(rank_window("PR-42", axis, cases(), true).is_empty());
+        assert!(rank_window("de la the", axis, cases(), true).is_empty());
     }
 
     #[test]

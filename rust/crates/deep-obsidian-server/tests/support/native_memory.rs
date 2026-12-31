@@ -1,14 +1,12 @@
 //! Exercise the native ledger and provider under the fixture's live grants.
-#[path = "../../../deep-obsidian-memory/tests/support/trial_model.rs"]
-mod trial_model;
 
 use super::{Audience, Fixture, Profiles, Role, BINDINGS};
+use crate::trial_model::Model;
 use deep_obsidian_memory::{
     ledger::{Approved, Error, Segment, Speaker},
     recall, Access, NativeMemory, OpenAiExtractor, Query, Source, VaultId,
 };
 use serde_json::json;
-use trial_model::Model;
 
 fn principal<'a>(access: &'a Audience<'_>) -> &'a str {
     &access.session.access.as_ref().unwrap().principal.user_id
