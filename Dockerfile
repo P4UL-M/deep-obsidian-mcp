@@ -80,6 +80,8 @@ RUN set -eux; \
     printf 'fn main() {}\n' > rust/crates/deep-obsidian-cli/src/service_main.rs; \
     mkdir -p rust/crates/deep-obsidian-memory/examples; \
     printf 'fn main() {}\n' > rust/crates/deep-obsidian-memory/examples/synthetic_capture.rs; \
+    mkdir -p rust/crates/deep-obsidian-memory/src/bin; \
+    printf 'fn main() {}\n' > rust/crates/deep-obsidian-memory/src/bin/memory-trial.rs; \
     cargo build --release --locked -p deep-obsidian-cli
 
 # The real sources. Every `.rs` is touched afterwards because cargo's freshness

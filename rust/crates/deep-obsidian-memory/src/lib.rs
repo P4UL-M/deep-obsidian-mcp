@@ -1,5 +1,12 @@
-//! Offline memory contracts. The server owns authorization and vault access.
+//! Native memory sandbox. The host owns authentication and vault access.
+mod extract;
+mod fusion;
 pub mod ledger;
+mod vectors;
+pub use extract::OpenAiExtractor;
+pub use vectors::Encoder;
+mod matcher;
+pub use ledger::{NativeMemory, Outcome, Progress};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

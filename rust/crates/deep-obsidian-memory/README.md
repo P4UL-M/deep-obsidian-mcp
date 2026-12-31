@@ -1,4 +1,4 @@
-# Offline fact retrieval experiment
+# Native memory sandbox
 
 Run from the repository root with synthetic data only.
 
@@ -7,11 +7,14 @@ cargo test --locked -p deep-obsidian-memory
 cargo test --locked -p deep-obsidian-server --test memory_replay -- --nocapture
 ```
 
-This unpublished crate has no vault backend. Only server tests depend on it.
-There is no public MCP tool, capture process, scheduler or production configuration
-in this experiment. Ordinary note tools, including `load_knowledge`, retain
-their existing contracts. Combined fact and note context belongs exclusively
-in a future explicit opt-in request to `load_knowledge`.
+The isolated engine exposes durable capture, a leased projection worker and
+authorized fact retrieval. The server exercises it in tests. The synthetic
+[JSONL trial](../../../scripts/native-memory/README.md) runs configurable local
+inference with a fresh store. See the [implementation plan](../../../docs/v2-memory-implementation-plan.md)
+for coverage and remaining integration work. The server keeps its existing note
+tools and configuration.
+
+See the [native proposal](../../../docs/v2-memory-proposal.md) for the architecture decision.
 
 ## Boundaries
 

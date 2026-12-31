@@ -1,0 +1,251 @@
+//! Isolated memory profile store. Only durable capture runs on the input path.
+//! A worker leases one head, releases SQLite for inference, then atomically
+//! publishes the complete projection if the lease and authorization still hold.
+use super::{check, Error, Evidence, Ledger, Result, Segment, Validity};
+use crate::{extract::Claim, Encoder, OpenAiExtractor, Source, VaultId};
+use rusqlite::{params, Connection};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+mod search;
+
+#[derive(Clone)]
+pub struct NativeMemory {
+    ledger: Arc<Mutex<Ledger>>,
+    encoder: Option<Encoder>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Idle,
+    Indexed(usize),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Progress {
+    pub queued: usize,
+    pub leased: usize,
+    pub exhausted: usize,
+    pub committed: usize,
+}
+
+impl NativeMemory {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            ledger: Arc::new(Mutex::new(Ledger::open(path)?)),
+            encoder: None,
+        })
+    }
+
+    pub fn with_encoder(mut self, encoder: Encoder) -> Self {
+        self.encoder = Some(encoder);
+        self
+    }
+
+    fn store(&self) -> Result<MutexGuard<'_, Ledger>> {
+        self.ledger.lock().map_err(|_| Error::Storage)
+    }
+
+    pub fn retain(
+        &self,
+        actor: &str,
+        segment: Segment<'_>,
+        project: Option<&str>,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<Source> {
+        self.store()?.accept_scoped(actor, segment, project, permit)
+    }
+
+    pub fn retain_dated(
+        &self,
+        actor: &str,
+        segment: Segment<'_>,
+        project: Option<&str>,
+        valid: Validity,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<Source> {
+        self.store()?
+            .accept_dated(actor, segment, project, valid, permit)
+    }
+
+    pub fn forget(
+        &self,
+        vault: &VaultId,
+        actor: &str,
+        source: &Source,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<()> {
+        self.store()?.forget(vault, actor, source, permit)
+    }
+
+    pub fn progress(
+        &self,
+        vault: &VaultId,
+        actor: &str,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<Progress> {
+        check(&permit, vault, actor)?;
+        let result = self.store()?.0.query_row(
+            "SELECT count(*) FILTER(WHERE attempts<5 AND coalesce(deadline,0)<=unixepoch()),
+                    count(*) FILTER(WHERE deadline>unixepoch()),
+                    count(*) FILTER(WHERE attempts>=5 AND coalesce(deadline,0)<=unixepoch()),
+                    (SELECT count(*) FROM committed c JOIN messages USING(vault,source)
+                     WHERE vault=?1 AND actor=?2 AND head=c.revision)
+             FROM jobs JOIN messages USING(vault,source) WHERE vault=?1 AND actor=?2",
+            params![vault.0, actor],
+            |r| {
+                Ok(Progress {
+                    queued: r.get(0)?,
+                    leased: r.get(1)?,
+                    exhausted: r.get(2)?,
+                    committed: r.get(3)?,
+                })
+            },
+        )?;
+        check(&permit, vault, actor)?;
+        Ok(result)
+    }
+
+    /// Recheck the lease before each separate model dispatch. A superseded or
+    /// erased turn cannot authorize sending its old quotes to a second model.
+    fn validate_dispatch(
+        &self,
+        lease: &super::Lease,
+        permit: &impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<()> {
+        let row = lease.evidence();
+        let live = self.store()?.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE vault=? AND source=? AND revision=?
+                           AND lease=? AND deadline>unixepoch())",
+            params![
+                row.vault.0,
+                row.source.source_id,
+                row.source.revision,
+                lease.token
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !live {
+            return Err(Error::Stale);
+        }
+        check(permit, &row.vault, &row.contributor)
+    }
+
+    /// The caller schedules by authenticated contributor and destination. An
+    /// idle result means no runnable work, including during another lease.
+    pub async fn work_one(
+        &self,
+        vault: &VaultId,
+        actor: &str,
+        extractor: &OpenAiExtractor,
+        permit: impl Fn(&VaultId, &str) -> bool + Sync,
+    ) -> Result<Outcome> {
+        let Some(lease) = self.store()?.claim(vault, actor, &permit)? else {
+            return Ok(Outcome::Idle);
+        };
+        let row = lease.evidence();
+        let projection = async {
+            self.validate_dispatch(&lease, &permit)?;
+            let claims = extractor
+                .extract(row)
+                .await
+                .map_err(|_| Error::UnavailableModel)?;
+            let quotes = claims
+                .iter()
+                .map(|c| &row.text[c.span.clone()])
+                .collect::<Vec<_>>();
+            self.validate_dispatch(&lease, &permit)?;
+            let vectors = match &self.encoder {
+                Some(encoder) => encoder
+                    .encode(&quotes)
+                    .await
+                    .map_err(|_| Error::UnavailableModel)?,
+                None => Vec::new(),
+            };
+            Ok((claims, vectors))
+        }
+        .await;
+        let (claims, vectors) = match projection {
+            Ok(data) => data,
+            Err(error) => {
+                let changed=self.store()?.0.execute(
+                    "UPDATE jobs SET lease=NULL,deadline=NULL,failure='projection'
+                     WHERE vault=? AND source=? AND revision=? AND lease=? AND deadline>unixepoch()",
+                    params![vault.0,row.source.source_id,row.source.revision,lease.token])?;
+                return Err(if changed == 1 { error } else { Error::Stale });
+            }
+        };
+        self.store()?.finish_with(&lease, permit, |db| {
+            project(
+                db,
+                row,
+                &claims,
+                &vectors,
+                self.encoder.as_ref(),
+                &extractor.model,
+            )
+        })?;
+        Ok(Outcome::Indexed(claims.len()))
+    }
+}
+
+fn project(
+    db: &Connection,
+    row: &Evidence,
+    claims: &[Claim],
+    vectors: &[Vec<f32>],
+    encoder: Option<&Encoder>,
+    model: &str,
+) -> Result<()> {
+    let source = &row.source;
+    for (i, claim) in claims.iter().enumerate() {
+        let span = claim.span.clone();
+        let quote = row.text.get(span.clone()).ok_or(Error::Invalid)?;
+        if !row.verifies(span.clone(), quote) {
+            return Err(Error::Invalid);
+        }
+        let vector = vectors.get(i).map(|values| {
+            values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        });
+        let group = claim.group.map(|n| format!("{}:{n}", source.revision));
+        let id:i64=db.query_row(
+            "INSERT INTO assertions(vault,source,revision,start_byte,end_byte,kind,status,conflict_group,vector,encoder)
+             VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+            params![row.vault.0,source.source_id,source.revision,span.start,span.end,
+                serde_json::to_string(&claim.kind).map_err(|_|Error::Invalid)?,
+                serde_json::to_string(&claim.status).map_err(|_|Error::Invalid)?,
+                group,vector,encoder.map(|e|&e.model)],|r|r.get(0))?;
+        db.execute(
+            "INSERT INTO assertion_terms(rowid,terms) VALUES(?,?)",
+            params![id, quote],
+        )?;
+        if claim.kind == crate::Kind::Preference && claim.status == crate::Status::Confirmed {
+            let normalized = quote.trim_end_matches('.').to_lowercase();
+            db.execute(
+                "INSERT INTO preferences(assertion,signature) VALUES(?,?)",
+                params![id, super::digest(&normalized)],
+            )?;
+        }
+        for label in &claim.entities {
+            let name = label
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            db.execute(
+                "INSERT OR IGNORE INTO mentions(assertion,name,label) VALUES(?,?,?)",
+                params![id, name, label],
+            )?;
+        }
+    }
+    db.execute(
+        "INSERT INTO committed(vault,source,revision,model) VALUES(?,?,?,?)",
+        params![row.vault.0, source.source_id, source.revision, model],
+    )?;
+    Ok(())
+}

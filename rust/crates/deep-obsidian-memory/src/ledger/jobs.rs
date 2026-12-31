@@ -5,7 +5,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 pub struct Lease {
     evidence: Evidence,
-    token: [u8; 16],
+    pub(super) token: [u8; 16],
 }
 
 impl Lease {
@@ -30,12 +30,12 @@ impl Ledger {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next = tx
             .query_row(
-                "UPDATE jobs SET lease=randomblob(16), deadline=unixepoch()+60, attempts=attempts+1
+                "UPDATE jobs SET lease=randomblob(16), deadline=unixepoch()+180, attempts=attempts+1
                  WHERE rowid=(
                      SELECT j.rowid FROM messages m JOIN jobs j USING (vault, source)
                      WHERE m.vault=? AND m.actor=? AND m.head=j.revision
-                       AND (j.deadline IS NULL OR j.deadline<=unixepoch())
-                     ORDER BY j.rowid LIMIT 1
+                       AND j.attempts<5 AND (j.deadline IS NULL OR j.deadline<=unixepoch())
+                     ORDER BY j.attempts, j.rowid LIMIT 1
                  ) RETURNING source, revision, lease",
                 params![vault.0, actor],
                 |r| {
@@ -61,9 +61,17 @@ impl Ledger {
         }))
     }
 
-    /// Acknowledge local work only. A future adapter must bind validated
-    /// outcomes and downstream intents inside this transaction before ack.
+    /// Acknowledge capture-only work in the offline journal example.
     pub fn finish(&mut self, lease: &Lease, permit: impl Fn(&VaultId, &str) -> bool) -> Result<()> {
+        self.finish_with(lease, permit, |_| Ok(()))
+    }
+
+    pub(super) fn finish_with(
+        &mut self,
+        lease: &Lease,
+        permit: impl Fn(&VaultId, &str) -> bool,
+        project: impl FnOnce(&rusqlite::Connection) -> Result<()>,
+    ) -> Result<()> {
         let actor = &lease.evidence.contributor;
         let vault = &lease.evidence.vault;
         check(&permit, vault, actor)?;
@@ -79,6 +87,7 @@ impl Ledger {
         if done != 1 {
             return Err(Error::Stale);
         }
+        project(&tx)?;
         check(&permit, vault, actor)?;
         tx.commit()?;
         Ok(())

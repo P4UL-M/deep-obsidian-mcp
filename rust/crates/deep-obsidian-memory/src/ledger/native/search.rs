@@ -1,0 +1,205 @@
+use super::NativeMemory;
+use crate::{
+    fusion::{rank, Candidate},
+    ledger::{evidence, Error, Result},
+    matcher::Matcher,
+    Fact, FactProvider, Page, Query, Source, Timeline, Unavailable, VaultId,
+};
+use async_trait::async_trait;
+use rusqlite::{params, Connection};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[async_trait]
+impl FactProvider for NativeMemory {
+    async fn recall(
+        &self,
+        vault: &VaultId,
+        query: &Query,
+        limit: usize,
+    ) -> std::result::Result<Page, Unavailable> {
+        let vector = match &self.encoder {
+            Some(encoder) => encoder.encode(&[&query.query]).await?.pop(),
+            None => None,
+        };
+        let db = self.clone();
+        let profile = vault.clone();
+        let request = query.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut store = db.store()?;
+            let tx = store.0.transaction()?;
+            let page = search(
+                &tx,
+                &profile,
+                &request,
+                limit,
+                db.encoder.as_ref().map(|e| e.model.as_str()),
+                vector.as_deref(),
+            )?;
+            tx.commit()?;
+            Ok::<_, Error>(page)
+        })
+        .await
+        .map_err(|_| Unavailable)?
+        .map_err(|_| Unavailable)
+    }
+}
+
+fn decode(bytes: Vec<u8>) -> Result<Vec<f32>> {
+    let (words, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() || words.is_empty() || words.len() > 4096 {
+        return Err(Error::Storage);
+    }
+    Ok(words.iter().copied().map(f32::from_le_bytes).collect())
+}
+
+// Exact, bounded vector scan for small profiles. Apply all visibility predicates
+// before the candidate budget or any graph expansion. One snapshot per vault.
+fn search(
+    db: &Connection,
+    vault: &VaultId,
+    query: &Query,
+    limit: usize,
+    encoder: Option<&str>,
+    vector: Option<&[f32]>,
+) -> Result<Page> {
+    const WINDOW: usize = 512;
+    let matcher = Matcher::new(&query.query);
+    let terms = matcher.terms();
+    if terms.is_empty() {
+        return Ok(Page {
+            facts: vec![],
+            partial: false,
+        });
+    }
+    let expression = terms
+        .iter()
+        .take(48)
+        .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut statement=db.prepare(
+        "SELECT a.id,a.source,a.revision,a.start_byte,a.end_byte,a.kind,a.status,a.conflict_group,
+                m.project_id,child.recorded_at,CASE WHEN encoder=?1 THEN vector END,
+                r.valid_from,r.valid_until,profile.signature
+         FROM assertions a
+         JOIN revisions r USING(vault,source,revision)
+         JOIN messages m USING(vault,source)
+         LEFT JOIN revisions child ON child.vault=r.vault AND child.source=r.source AND child.parent=r.revision
+         LEFT JOIN preferences profile ON profile.assertion=a.id
+         WHERE a.vault=?2 AND m.head IS NOT NULL AND (?3 IS NULL OR m.project_id=?3)
+           AND r.recorded_at<=?4 AND (child.recorded_at IS NULL OR ?4<child.recorded_at)
+           AND (r.valid_from IS NULL OR r.valid_from<=?7)
+           AND (r.valid_until IS NULL OR ?7<r.valid_until)
+         ORDER BY a.id IN (SELECT rowid FROM assertion_terms WHERE assertion_terms MATCH ?5) DESC,
+                  r.recorded_at DESC,a.id DESC LIMIT ?6")?;
+    let mut rows = statement.query(params![
+        encoder,
+        vault.0,
+        query.project_id,
+        query.known_at,
+        expression,
+        WINDOW + 1,
+        query.valid_at
+    ])?;
+    let mut mentions = db.prepare("SELECT name FROM mentions WHERE assertion=?")?;
+    let mut candidates = Vec::new();
+    let mut names = Vec::new();
+    let mut supports = BTreeMap::new();
+    let mut seeds = BTreeMap::<String, BTreeSet<usize>>::new();
+    let mut partial = terms.len() > 48;
+    while let Some(row) = rows.next()? {
+        if candidates.len() == WINDOW {
+            partial = true;
+            break;
+        }
+        let id: i64 = row.get(0)?;
+        let source = Source {
+            source_id: row.get(1)?,
+            revision: row.get(2)?,
+        };
+        let proof = evidence(db, vault, &source)?;
+        let start: usize = row.get(3)?;
+        let end: usize = row.get(4)?;
+        let quote = proof.text.get(start..end).ok_or(Error::Storage)?;
+        if !proof.verifies(start..end, quote) {
+            return Err(Error::Storage);
+        }
+        let fact = Fact {
+            id: format!("{}:{start}:{end}", source.revision),
+            vault_id: vault.clone(),
+            kind: serde_json::from_str(&row.get::<_, String>(5)?).map_err(|_| Error::Storage)?,
+            value: quote.to_owned(),
+            status: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|_| Error::Storage)?,
+            by: proof.speaker.label().to_string(),
+            sources: vec![source],
+            project_id: row.get(8)?,
+            conflict_group: row.get(7)?,
+            time: Timeline {
+                recorded_at: proof.recorded_at,
+                recorded_until: row.get(9)?,
+                valid_from: row.get(11)?,
+                valid_until: row.get(12)?,
+            },
+        };
+        if let Some(signature) = row.get::<_, Option<Vec<u8>>>(13)? {
+            supports.insert(fact.id.clone(), (proof.contributor, signature));
+        }
+        let entities = mentions
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if matcher.score(quote).is_some() {
+            for name in &entities {
+                seeds
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(candidates.len());
+            }
+        }
+        names.push(entities);
+        let vector = row.get::<_, Option<Vec<u8>>>(10)?.map(decode).transpose()?;
+        candidates.push(Candidate {
+            fact,
+            vector,
+            graph: 0,
+        });
+    }
+    for (index, row) in candidates.iter_mut().enumerate() {
+        row.graph = names[index]
+            .iter()
+            .filter_map(|name| seeds.get(name))
+            .flatten()
+            .filter(|&&other| other != index)
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+    let facts = rank(&query.query, vector, candidates);
+    // Consolidate identical, independently evidenced preferences within the
+    // same authorized project and speaker. Corrections/erasure remove support
+    // automatically because contributors are selected from this snapshot.
+    let mut profile = BTreeMap::new();
+    let mut consolidated: Vec<Fact> = Vec::new();
+    for fact in facts {
+        if let Some((actor, signature)) = supports.remove(&fact.id) {
+            let key = (
+                fact.project_id.clone(),
+                actor,
+                fact.by.clone(),
+                signature,
+                fact.time.valid_from,
+                fact.time.valid_until,
+            );
+            let i = *profile.entry(key).or_insert(consolidated.len());
+            if let Some(prior) = consolidated.get_mut(i) {
+                prior.sources.extend(fact.sources);
+                continue;
+            }
+        }
+        consolidated.push(fact);
+    }
+    partial |= consolidated.len() > limit;
+    consolidated.truncate(limit);
+    Ok(Page {
+        facts: consolidated,
+        partial,
+    })
+}

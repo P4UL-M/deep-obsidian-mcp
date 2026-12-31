@@ -1,0 +1,102 @@
+# Synthetic French and English memory replay
+
+Run [replay.py](replay.py) from the repository root on macOS or Linux using
+Python 3.10+ and a prebuilt `memory-trial` binary. Start a dedicated local model
+first. Substitute its full chat completions URL, model name and binary path.
+
+```sh
+MEMORY_TRIAL_MODEL_URL=http://127.0.0.1:8080/v1/chat/completions \
+MEMORY_TRIAL_MODEL_NAME=local-model \
+python3 -I scripts/native-memory/replay.py /absolute/path/to/memory-trial
+```
+
+For an embedding run, also set `MEMORY_TRIAL_EMBEDDINGS_URL` and
+`MEMORY_TRIAL_EMBEDDINGS_NAME`. Both URLs require HTTP, a loopback host and an
+explicit port. Use credential-free endpoints. The script starts one
+`--synthetic` process in a fresh temporary directory and passes only these
+settings and a system PATH. Each JSON Lines exchange has a 120-second deadline.
+
+The fixed corpus covers seven turns, a correction from Friday to Monday and
+an explicit forget. The script drains queued work after each contribution
+and checks the old date immediately after the correction receipt, before
+draining its replacement. All questions and labels are fixed in the script.
+
+## Reading the JSON report
+
+- `hits` counts the seven labelled questions after correction. Each hit needs
+  a complete response, a verbatim excerpt containing the required words,
+  the expected speaker and status, and exactly the source ID and revision
+  returned by the CLI. `top1` counts hits in first place. Per-probe `rank`
+  uses those evidence checks. `words_at` checks only the words. Both ranks
+  start at one. A partial response earns zero even if a rank is present.
+- `abstained_on_unknown` requires a complete empty result for the ferry
+  question. `leak_probes` records retired receipts or date words found in
+  results. Check `correction_verified` and `erasure_verified` alongside it.
+  The erasure check also requires the independent Orion fact to remain visible.
+- `latency_ms` reports sample count, median and maximum by CLI operation.
+  `elapsed_ms` includes process startup and shutdown. Byte counts cover the
+  JSON Lines pipes. The CLI exposes no provider token usage or price, so both
+  fields are null.
+
+A completed run can report missed facts or failed checks. Keep the report
+with the binary revision, model versions and settings for each comparison.
+This small replay measures one synthetic session. It cannot establish model
+quality across domains, physical erasure, or isolation between users.
+
+## Structured generation and independent labels
+
+Build the fixture with `cargo build --locked -p deep-obsidian-memory --bin memory-trial`.
+Use a dedicated numeric loopback endpoint ending in `/chat/completions`.
+For a small model consider applying the full-match [decoding grammar](claims.regex)
+at the model server. It fixes field names and JSON syntax. The model still
+chooses the number of memories (including zero), sentence numbers, categories,
+statuses, conflict groups and entity names. The Rust validator resolves each
+one-based number against the original UTF-8 bytes and rejects invalid batches.
+
+Append `--paraphrases` after the binary path to change the seven queries while
+keeping the receipts, speaker labels, expected values and statuses fixed. Run
+with embeddings both disabled and enabled, always using the same extractor
+settings. Correction and erasure scores also require the positive replacement
+hit, so they can be false when just that paraphrase misses. Inspect the
+individual probes separately. The replay uses only synthetic identities.
+
+Under the same extraction environment, run the opt-in server adapter test
+with `cargo test --locked -p deep-obsidian-server --test multiuser live_model_under_server_grants -- --ignored`.
+The normal test suite uses a scripted endpoint to exercise race and error
+paths reproducibly. The opt-in run uses the configured local extractor.
+
+## Sandbox observation, 31 December 2026
+
+A single local run used MLX Qwen2.5 1.5B Instruct 4-bit (greedy) and
+ONNX paraphrase-multilingual-MiniLM-L12-v2 (ARM64 int8, masked mean pooling,
+L2 normalization, 128 tokens). The local trial adapter applied the regex to
+the decoded prefix at every step. It chose the highest scoring viable token
+among the top 256 plus single ASCII tokens, allowed EOS at a complete match
+and capped output at 550 tokens. The adapter was temporary. Configure
+structured decoding separately when reproducing this test. Free decoding
+on this small model often produced malformed JSON. An early run with
+literal quotes scored 0/7. The engine rejected the malformed batches.
+
+| Question set | Query encoder | Correct first result with exact receipt | Median recall, 15 calls |
+| --- | --- | --- | --- |
+| Direct | Off | 7/7 | 3.6 ms |
+| Direct | On | 7/7 | 36.4 ms |
+| Cross-language paraphrases | Off | 1/7 | 4.2 ms |
+| Cross-language paraphrases | On | 3/7 | 18.3 ms |
+
+With embeddings on the direct run, median capture took 4.3 ms for seven
+turns. Processing one queued turn took 1,396 ms median across eight jobs.
+Local generation logs counted 2,170 prompt tokens and 241 generated tokens.
+That excludes embedding work. There was no metered API bill. Runtime and
+electricity costs were not measured. The test stopped returning the old
+revision before the replacement was indexed. Forgetting suppressed both
+revisions, preserved an unrelated receipt and left zero unsupported sources.
+The unknown question produced no hit. A separate live server-fixture test
+checked two private profiles and a shared one with delegation and revocation.
+
+The score checks words, speaker, status and provenance. It does not evaluate
+every kind label, entity or returned distractor. For example, the model also
+indexed an administrative sentence about correcting the date and treated
+a short unqualified schedule as a proposal. These queries are now development
+data. Use a fresh independent set before changing thresholds or declaring
+generalization. Results from other engines are outside this run.

@@ -1,4 +1,4 @@
-//! Isolated, synthetic capture experiment. No server, worker or provider runs here.
+//! Transactional capture of approved, authenticated contributions.
 //!
 //! The caller owns authentication, opt-in and policy. Each `permit` callback
 //! must consult live rights for that operation, fail closed, and run under a
@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, ops::Range, path::Path, time::Duration};
 
 mod jobs;
+mod native;
 pub use jobs::Lease;
+pub use native::{NativeMemory, Outcome, Progress};
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +30,8 @@ pub enum Error {
     Stale,
     #[error("retry delivery without advancing the cursor")]
     Backpressure,
+    #[error("local model unavailable or invalid response")]
+    UnavailableModel,
     #[error("memory store unavailable")]
     Storage,
 }
@@ -128,6 +132,14 @@ fn digest(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
+/// Trusted validity supplied by the caller in UTC seconds. Unknown bounds
+/// stay unknown. Neither ingest time nor a guessed date fills in missing data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Validity {
+    pub from: Option<i64>,
+    pub until: Option<i64>,
+}
+
 pub struct Ledger(Connection);
 
 fn check(permit: &impl Fn(&VaultId, &str) -> bool, vault: &VaultId, actor: &str) -> Result<()> {
@@ -183,8 +195,11 @@ impl Ledger {
             (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
                 tx.execute_batch(include_str!("ledger/schema.sql"))?;
             }
-            (1_146_047_794, 1) => (),
+            (1_146_047_794, 1 | 2) => (),
             _ => return Err(Error::Storage),
+        }
+        if identity.1 < 2 {
+            tx.execute_batch(include_str!("ledger/facts.sql"))?;
         }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -203,6 +218,33 @@ impl Ledger {
         segment: Segment<'_>,
         permit: impl Fn(&VaultId, &str) -> bool,
     ) -> Result<Source> {
+        self.accept_scoped(actor, segment, None, permit)
+    }
+
+    pub fn accept_scoped(
+        &mut self,
+        actor: &str,
+        segment: Segment<'_>,
+        project_id: Option<&str>,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<Source> {
+        self.accept_dated(actor, segment, project_id, Validity::default(), permit)
+    }
+
+    fn accept_dated(
+        &mut self,
+        actor: &str,
+        segment: Segment<'_>,
+        project_id: Option<&str>,
+        valid: Validity,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<Source> {
+        if valid.from.zip(valid.until).is_some_and(|(lo, hi)| lo >= hi) {
+            return Err(Error::Invalid);
+        }
+        if project_id.is_some_and(|p| p.trim().is_empty() || p.len() > 256) {
+            return Err(Error::Invalid);
+        }
         let vault = segment.destination;
         check(&permit, vault, actor)?;
         let tx = self
@@ -219,6 +261,13 @@ impl Ledger {
         let source_id = match message {
             Some((_, None, _)) => return Err(Error::Unavailable),
             Some((id, Some(head), speaker)) => {
+                if !tx.query_row(
+                    "SELECT project_id IS ? FROM messages WHERE vault=? AND source=?",
+                    params![project_id, vault.0, id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Error::Conflict);
+                }
                 if speaker != segment.speaker.label()
                     || segment.parent.is_some_and(|p| p.source_id != id)
                 {
@@ -226,12 +275,13 @@ impl Ledger {
                 }
                 let previous = tx
                     .query_row(
-                        "SELECT revision, digest=? AND observed_at=? AND parent IS ?
+                        "SELECT revision, digest=? AND observed_at=? AND parent IS ? AND valid_from IS ? AND valid_until IS ?
                          FROM revisions WHERE vault=? AND source=? AND revision_key=?",
                         params![
                             hash,
                             segment.observed_at,
                             segment.parent.map(|p| &p.revision),
+                            valid.from,valid.until,
                             vault.0,
                             id,
                             segment.revision_key
@@ -256,9 +306,15 @@ impl Ledger {
             }
             None if segment.parent.is_some() => return Err(Error::Conflict),
             None => tx.query_row(
-                "INSERT INTO messages(vault, actor, message_key, speaker, source)
-                     VALUES (?, ?, ?, ?, lower(hex(randomblob(16)))) RETURNING source",
-                params![vault.0, actor, segment.message_key, segment.speaker.label()],
+                "INSERT INTO messages(vault, actor, message_key, speaker, project_id, source)
+                     VALUES (?, ?, ?, ?, ?, lower(hex(randomblob(16)))) RETURNING source",
+                params![
+                    vault.0,
+                    actor,
+                    segment.message_key,
+                    segment.speaker.label(),
+                    project_id
+                ],
                 |r| r.get(0),
             )?,
         };
@@ -273,8 +329,8 @@ impl Ledger {
         }
         let revision: String = tx.query_row(
             "INSERT INTO revisions(vault, source, revision, revision_key, parent,
-                                   observed_at, excerpt, digest)
-             VALUES (?, ?, lower(hex(randomblob(16))), ?, ?, ?, ?, ?) RETURNING revision",
+                                   observed_at, excerpt, digest, valid_from, valid_until)
+             VALUES (?, ?, lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?, ?) RETURNING revision",
             params![
                 vault.0,
                 source_id,
@@ -282,7 +338,9 @@ impl Ledger {
                 segment.parent.map(|p| &p.revision),
                 segment.observed_at,
                 segment.excerpt.0,
-                hash
+                hash,
+                valid.from,
+                valid.until
             ],
             |r| r.get(0),
         )?;
@@ -293,7 +351,7 @@ impl Ledger {
         tx.execute(
             "INSERT INTO jobs(vault, source, revision) VALUES (?, ?, ?)
              ON CONFLICT(vault, source) DO UPDATE SET revision=excluded.revision,
-               lease=NULL, deadline=NULL, attempts=0",
+               lease=NULL, deadline=NULL, attempts=0, failure=NULL",
             params![vault.0, source_id, revision],
         )?;
         check(&permit, vault, actor)?;
