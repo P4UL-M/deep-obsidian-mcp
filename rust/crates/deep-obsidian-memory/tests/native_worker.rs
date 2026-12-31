@@ -187,3 +187,115 @@ async fn stale_or_revoked_projection_cannot_publish_after_dispatch() {
     model.assert_idle();
     model.close();
 }
+
+#[tokio::test]
+async fn alias_visibility_tracks_time_author_ambiguity_and_physical_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = VaultId("common".into());
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let inputs = [
+        ("a", "Project Atlas starts Monday.", vec!["Atlas"]),
+        ("b", "Project Atlas starts Tuesday.", vec!["Atlas"]),
+        ("a", "Project Atlas opens Thursday.", vec!["Atlas"]),
+        (
+            "a",
+            "Project Atlas is also known as Orage.",
+            vec!["Atlas", "Orage"],
+        ),
+        (
+            "a",
+            "Le projet Lune est aussi appelé Orage.",
+            vec!["Lune", "Orage"],
+        ),
+    ];
+    let model = Model::spawn(inputs.iter().map(|(_,_,entities)| {
+        json!({"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":entities}]}).to_string()
+    }).collect());
+    let extractor = OpenAiExtractor::new(&model.url, "synthetic").unwrap();
+    let lookup = |valid_at| Query {
+        query: "Orage".into(),
+        project_id: None,
+        ..query(valid_at)
+    };
+    let mut receipts = vec![];
+    for (i, (actor, text, _)) in inputs.iter().enumerate() {
+        let project = if i == 2 { "other" } else { "kiosk" };
+        let bounds = if i == 3 {
+            Validity {
+                from: Some(10),
+                until: Some(30),
+            }
+        } else {
+            Validity::default()
+        };
+        let mut item = segment(&vault, i as u8 + 1);
+        item.excerpt = Approved::select(text, 0..text.len(), &[]).unwrap();
+        receipts.push(
+            store
+                .retain_dated(actor, item, Some(project), bounds, permit)
+                .unwrap(),
+        );
+        store
+            .work_one(&vault, actor, &extractor, permit)
+            .await
+            .unwrap();
+        model.assert_delta("user", text);
+        if i == 3 {
+            for t in [9, 30] {
+                assert!(store
+                    .recall(&vault, &lookup(t), 12)
+                    .await
+                    .unwrap()
+                    .facts
+                    .is_empty());
+            }
+            let facts = store.recall(&vault, &lookup(10), 12).await.unwrap().facts;
+            assert_eq!(facts.len(), 2, "{facts:?}");
+            let linked = facts.iter().find(|f| f.alias_evidence.is_some()).unwrap();
+            assert_eq!(linked.sources, [receipts[0].clone()]);
+            let path = linked.alias_evidence.as_ref().unwrap();
+            assert_eq!(path.source, receipts[3]);
+            assert_eq!(path.time.valid_until, Some(30));
+            let mut earlier = lookup(10);
+            earlier.known_at = path.time.recorded_at - 1;
+            assert!(store
+                .recall(&vault, &earlier, 12)
+                .await
+                .unwrap()
+                .facts
+                .is_empty());
+        }
+    }
+    model.close();
+    drop(store);
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let read = async || store.recall(&vault, &lookup(10), 12).await.unwrap().facts;
+    let ambiguous = read().await;
+    assert_eq!(ambiguous.len(), 2, "only the two literal declarations");
+    assert!(ambiguous.iter().all(|f| f.alias_evidence.is_none()));
+    store.forget(&vault, "a", &receipts[4], permit).unwrap();
+    assert!(read().await.iter().any(|f| f.alias_evidence.is_some()));
+    store.forget(&vault, "a", &receipts[3], permit).unwrap();
+    assert!(read().await.is_empty());
+    let exact = store
+        .recall(
+            &vault,
+            &Query {
+                query: "Atlas".into(),
+                ..lookup(10)
+            },
+            12,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.facts.len(), 3);
+    let db = rusqlite::Connection::open(dir.path().join("memory.sqlite")).unwrap();
+    let left: i64 = db
+        .query_row(
+            "SELECT count(*) FROM entity_subjects WHERE alias IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+}

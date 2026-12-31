@@ -49,6 +49,7 @@ impl FactProvider for Federation {
             value: "Launch on Monday".into(),
             status: Status::Confirmed,
             by: "lead".into(),
+            alias_evidence: None,
             sources: vec![Source {
                 source_id: "e".into(),
                 revision: "1".into(),

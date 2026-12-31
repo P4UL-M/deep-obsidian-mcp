@@ -319,7 +319,7 @@ fn unrelated_or_newer_databases_and_corrupted_evidence_are_rejected() {
         db.claim(&vault, "alice", allow),
         Err(Error::Storage)
     ));
-    db.0.execute_batch("PRAGMA user_version=3").unwrap();
+    db.0.execute_batch("PRAGMA user_version=4").unwrap();
     drop(db);
     assert!(matches!(Ledger::open(dir.path()), Err(Error::Storage)));
     let other = tempdir().unwrap();
@@ -329,4 +329,32 @@ fn unrelated_or_newer_databases_and_corrupted_evidence_are_rejected() {
         .unwrap();
     drop(foreign);
     assert!(matches!(Ledger::open(other.path()), Err(Error::Storage)));
+}
+
+#[test]
+fn legacy_journal_gets_an_empty_subject_index_without_guessing_from_mentions() {
+    let dir = tempdir().unwrap();
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let vault = VaultId("fixture".into());
+    let source = db
+        .accept(
+            "alice",
+            segment(&vault, "Project Atlas starts Monday."),
+            allow,
+        )
+        .unwrap();
+    db.0.execute_batch("DROP TABLE entity_subjects; PRAGMA user_version=2")
+        .unwrap();
+    drop(db);
+    let db = Ledger::open(dir.path()).unwrap();
+    assert_eq!(
+        db.read(&vault, "alice", &source, allow).unwrap().text,
+        "Project Atlas starts Monday."
+    );
+    assert!(!db
+        .0
+        .prepare("SELECT 1 FROM entity_subjects")
+        .unwrap()
+        .exists([])
+        .unwrap());
 }

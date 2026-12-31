@@ -84,9 +84,15 @@ fn within(t: i64, start: Option<i64>, end: Option<i64>) -> bool {
 
 impl Fact {
     pub(crate) fn matches_query(&self, query: &Query) -> bool {
-        let time = &self.time;
-        within(query.known_at, Some(time.recorded_at), time.recorded_until)
-            && within(query.valid_at, time.valid_from, time.valid_until)
+        let visible = |time: &crate::Timeline| {
+            within(query.known_at, Some(time.recorded_at), time.recorded_until)
+                && within(query.valid_at, time.valid_from, time.valid_until)
+        };
+        visible(&self.time)
+            && self
+                .alias_evidence
+                .as_ref()
+                .is_none_or(|e| visible(&e.time))
             && (query.project_id.is_none() || query.project_id == self.project_id)
     }
 }
@@ -105,6 +111,12 @@ fn validate(vault: &VaultId, query: &Query, page: Page) -> Option<Vec<Fact>> {
                 .conflict_group
                 .as_ref()
                 .is_some_and(|group| group.trim().is_empty())
+            || fact.alias_evidence.as_ref().is_some_and(|e| {
+                e.by != fact.by
+                    || e.value.trim().is_empty()
+                    || e.source.source_id.is_empty()
+                    || e.source.revision.is_empty()
+            })
             || fact.sources.is_empty()
             || fact.by.trim().is_empty()
             || fact.value.trim().is_empty()
