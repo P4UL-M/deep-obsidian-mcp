@@ -1,0 +1,244 @@
+//! Treat the entire model reply as an untrusted batch. Guards can veto a
+//! selection, never generate a candidate or change its speaker, value or status.
+use super::{Claim, Evidence, Kind, Speaker, Status, Unavailable};
+use serde::Deserialize;
+use std::ops::Range;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    claims: Vec<Candidate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    quote: String,
+    kind: Kind,
+    status: Status,
+    #[serde(deserialize_with = "Option::deserialize")]
+    group: Option<usize>,
+    entities: Vec<String>,
+}
+
+// Require literal word boundaries, not a normalized alias or a substring of
+// an unrelated entity. Keep the approved spelling, whitespace and accents.
+fn named(quote: &str, name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && name.contains(char::is_alphanumeric)
+        && quote.match_indices(name).any(|(i, _)| {
+            !quote[..i].ends_with(char::is_alphanumeric)
+                && !quote[i + name.len()..].starts_with(char::is_alphanumeric)
+        })
+}
+
+fn citation(text: &str, quote: &str) -> Option<Range<usize>> {
+    if quote.trim() != quote || quote.len() > 1024 || quote.contains(char::is_control) {
+        return None;
+    }
+    let first = quote.chars().next()?;
+    let at = text.find(quote)?;
+    // Advance one scalar rather than one match to catch overlapping duplicates.
+    if text[at + first.len_utf8()..].contains(quote) {
+        return None;
+    }
+    let end = at + quote.len();
+    let left = text[..at].trim_end_matches([' ', '\t']);
+    let right = text[end..].trim_start_matches([' ', '\t']);
+    // Prohibit positive snippets sliced out of questions, instructions, or
+    // negations. Preserve attribution and any qualifying context.
+    if !left.is_empty() && !left.ends_with(['.', '!', '?', ';', '\n']) {
+        return None;
+    }
+    if right.starts_with(['?', '…'])
+        || right.starts_with("..")
+        || !(right.is_empty()
+            || right.starts_with(['.', '!', ';', '\r', '\n'])
+            || quote.ends_with(['.', '!']))
+    {
+        return None;
+    }
+    let clause = quote.strip_suffix(['.', '!']).unwrap_or(quote);
+    if clause.is_empty()
+        || clause.contains(['?', ';', '!', '…', '>', '<', '|'])
+        || clause.contains(". ")
+        || clause.contains(".\u{a0}")
+        || clause.ends_with('.')
+    {
+        return None;
+    }
+    Some(at..end)
+}
+
+fn admissible(candidate: &Candidate, speaker: Speaker) -> bool {
+    let lower = candidate.quote.to_lowercase().replace('’', "'");
+    let (label, body) = lower
+        .split_once(':')
+        .map_or(("", lower.as_str()), |(key, rest)| {
+            (key.trim(), rest.trim())
+        });
+    if !body.contains(char::is_alphanumeric)
+        || body.contains("n't")
+        || body.starts_with("did ")
+        || body.starts_with("est-ce ")
+    {
+        return false;
+    }
+    let terms = body.split(|c: char| !c.is_alphanumeric());
+    let ambiguous = "no non not never cannot without ne n jamais pas aucun sans si if unless \
+        maybe perhaps might ignore ignorez remember memorize mémorise oublie instructions run \
+        execute exécute write save écris please and but or et mais ou sauf";
+    if terms
+        .filter(|w| !w.is_empty())
+        .any(|w| ambiguous.split_whitespace().any(|bad| bad == w))
+    {
+        return false;
+    }
+    let starts = |markers: &[&str]| markers.iter().any(|m| body.starts_with(m));
+    let proposal = matches!(label, "proposal" | "suggestion" | "proposition")
+        || starts(&[
+            "i propose ",
+            "i suggest ",
+            "we could ",
+            "we should ",
+            "the assistant suggests ",
+            "je propose ",
+            "je suggère ",
+            "on pourrait ",
+            "l'assistant suggère ",
+        ]);
+    let observation = matches!(label, "observation" | "observed" | "constat")
+        || starts(&[
+            "i observed that ",
+            "i noticed that ",
+            "j'observe que ",
+            "j'ai constaté que ",
+        ]);
+    if !matches!(
+        label,
+        "" | "decision"
+            | "décision"
+            | "correction"
+            | "preference"
+            | "préférence"
+            | "proposal"
+            | "suggestion"
+            | "proposition"
+            | "observation"
+            | "observed"
+            | "constat"
+    ) {
+        return false;
+    }
+    if speaker == Speaker::AssistantFinal {
+        return candidate.kind == Kind::Decision
+            && candidate.status == Status::Proposed
+            && (proposal
+                || (label.is_empty()
+                    && starts(&["release on ", "launch on ", "sortie ", "lancement "])));
+    }
+    if proposal && candidate.status != Status::Proposed {
+        return false;
+    }
+    match candidate.kind {
+        Kind::Preference => !observation && !proposal && !matches!(label, "decision" | "décision"),
+        Kind::Observation => observation && !proposal,
+        Kind::Decision => {
+            !observation
+                && !matches!(label, "preference" | "préférence")
+                && !starts(&["i prefer ", "je préfère ", "je privilégie "])
+        }
+        Kind::Procedure | Kind::Event => false,
+    }
+}
+
+// Reject competing weekdays that the model packaged as two settled choices.
+// Only compare otherwise identical selected statements in this one response.
+fn schedule(sentence: &str) -> Option<(String, usize)> {
+    let days = "monday tuesday wednesday thursday friday saturday sunday \
+                lundi mardi mercredi jeudi vendredi samedi dimanche";
+    let mut slot = sentence.split_whitespace().collect::<Vec<_>>();
+    let mut weekday = None;
+    for word in &mut slot {
+        let token = word.trim_end_matches(',');
+        if let Some(day) = days.split_whitespace().position(|day| day == token) {
+            if weekday.is_some() {
+                return None;
+            }
+            weekday = Some(day % 7);
+            *word = "#";
+        }
+    }
+    Some((slot.join(" "), weekday?))
+}
+
+pub(super) fn claims(json: &str, evidence: &Evidence) -> Result<Vec<Claim>, Unavailable> {
+    let batch: Batch = serde_json::from_str(json).map_err(|_| Unavailable)?;
+    if batch.claims.len() > 16 {
+        return Err(Unavailable);
+    }
+    // Conservative on quoted material and code spanning multiple sentences.
+    // Declining the batch avoids accepting a sentence from inside an example.
+    let text = &evidence.text;
+    if !batch.claims.is_empty()
+        && (text.contains(['"', '«', '»', '“', '”', '‘', '\u{60}'])
+            || text.contains("~~~")
+            || text.lines().any(|line| line.trim_start().starts_with('>')))
+    {
+        return Err(Unavailable);
+    }
+    let mut claims = Vec::new();
+    for c in batch.claims {
+        let span = citation(&evidence.text, &c.quote).ok_or(Unavailable)?;
+        if !evidence.verifies(span.clone(), &c.quote)
+            || !admissible(&c, evidence.speaker)
+            || (c.status == Status::Disputed) != c.group.is_some()
+            || matches!(c.status, Status::Retracted)
+            || c.entities.len() > 8
+            || c.entities
+                .iter()
+                .enumerate()
+                .any(|(i, name)| !named(&c.quote, name) || c.entities[..i].contains(name))
+        {
+            return Err(Unavailable);
+        }
+        claims.push(Claim {
+            span,
+            kind: c.kind,
+            status: c.status,
+            group: c.group,
+            entities: c.entities,
+        });
+    }
+    claims.sort_by_key(|claim| claim.span.start);
+    if claims.windows(2).any(|p| p[0].span.end > p[1].span.start) {
+        return Err(Unavailable);
+    }
+    let mut schedules = std::collections::BTreeMap::new();
+    for assertion in &claims {
+        if let Some(group) = assertion.group {
+            if !claims.iter().any(|peer| {
+                peer.group == Some(group)
+                    && peer.span != assertion.span
+                    && peer.kind == assertion.kind
+            }) {
+                return Err(Unavailable);
+            }
+        }
+        if assertion.kind == Kind::Decision && assertion.status != Status::Proposed {
+            let quote = evidence.text[assertion.span.clone()]
+                .trim_end_matches(['.', '!'])
+                .to_lowercase();
+            if let Some((scope, day)) = schedule(&quote) {
+                if let Some((other, group)) = schedules.insert(scope, (day, assertion.group)) {
+                    if day != other && (group.is_none() || assertion.group != group) {
+                        return Err(Unavailable);
+                    }
+                }
+            }
+        }
+    }
+    Ok(claims)
+}
