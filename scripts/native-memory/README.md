@@ -42,3 +42,61 @@ A completed run can report missed facts or failed checks. Keep the report
 with the binary revision, model versions and settings for each comparison.
 This small replay measures one synthetic session. It cannot establish model
 quality across domains, physical erasure, or isolation between users.
+
+## Structured generation and independent labels
+
+Build the fixture with `cargo build --locked -p deep-obsidian-memory --bin memory-trial`.
+Use a dedicated numeric loopback endpoint ending in `/chat/completions`.
+For a small model consider applying the full-match [decoding grammar](claims.regex)
+at the model server. It fixes field names and JSON syntax. The model still
+chooses the number of memories (including zero), sentence numbers, categories,
+statuses, conflict groups and entity names. The Rust validator resolves each
+one-based number against the original UTF-8 bytes and rejects invalid batches.
+
+Append `--paraphrases` after the binary path to change the seven queries while
+keeping the receipts, speaker labels, expected values and statuses fixed. Run
+with embeddings both disabled and enabled, always using the same extractor
+settings. Correction and erasure scores also require the positive replacement
+hit, so they can be false when just that paraphrase misses. Inspect the
+individual probes separately. The replay uses only synthetic identities.
+
+Under the same extraction environment, run the opt-in server adapter test
+with `cargo test --locked -p deep-obsidian-server --test multiuser live_model_under_server_grants -- --ignored`.
+The normal test suite uses a scripted endpoint to exercise race and error
+paths reproducibly. The opt-in run uses the configured local extractor.
+
+## Sandbox observation, 31 December 2026
+
+A single local run used MLX Qwen2.5 1.5B Instruct 4-bit (greedy) and
+ONNX paraphrase-multilingual-MiniLM-L12-v2 (ARM64 int8, masked mean pooling,
+L2 normalization, 128 tokens). The local trial adapter applied the regex to
+the decoded prefix at every step. It chose the highest scoring viable token
+among the top 256 plus single ASCII tokens, allowed EOS at a complete match
+and capped output at 550 tokens. The adapter was temporary. Configure
+structured decoding separately when reproducing this test. Free decoding
+on this small model often produced malformed JSON. An early run with
+literal quotes scored 0/7. The engine rejected the malformed batches.
+
+| Question set | Query encoder | Correct first result with exact receipt | Median recall, 15 calls |
+| --- | --- | --- | --- |
+| Direct | Off | 7/7 | 3.6 ms |
+| Direct | On | 7/7 | 36.4 ms |
+| Cross-language paraphrases | Off | 1/7 | 4.2 ms |
+| Cross-language paraphrases | On | 3/7 | 18.3 ms |
+
+With embeddings on the direct run, median capture took 4.3 ms for seven
+turns. Processing one queued turn took 1,396 ms median across eight jobs.
+Local generation logs counted 2,170 prompt tokens and 241 generated tokens.
+That excludes embedding work. There was no metered API bill. Runtime and
+electricity costs were not measured. The test stopped returning the old
+revision before the replacement was indexed. Forgetting suppressed both
+revisions, preserved an unrelated receipt and left zero unsupported sources.
+The unknown question produced no hit. A separate live server-fixture test
+checked two private profiles and a shared one with delegation and revocation.
+
+The score checks words, speaker, status and provenance. It does not evaluate
+every kind label, entity or returned distractor. For example, the model also
+indexed an administrative sentence about correcting the date and treated
+a short unqualified schedule as a proposal. These queries are now development
+data. Use a fresh independent set before changing thresholds or declaring
+generalization. Results from other engines are outside this run.

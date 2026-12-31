@@ -1,6 +1,6 @@
 """Frozen, synthetic FR/EN acceptance replay against the actual memory-trial CLI.
 
-python3 -I scripts/native-memory/replay.py /absolute/path/to/memory-trial
+python3 -I scripts/native-memory/replay.py /absolute/path/to/memory-trial [--paraphrases]
 Supply dedicated loopback endpoints via MEMORY_TRIAL_MODEL_URL and
 MEMORY_TRIAL_MODEL_NAME. Optional EMBEDDINGS settings use the same prefix.
 No retries, generated questions or model judge. A missing result scores zero.
@@ -37,6 +37,17 @@ CASES = (
 )
 CORRECTION = ("m1", "user", "Nous corrigeons la date. La livraison du projet Lune est prévue lundi.",
               CASES[0][3], ("Lune", "lundi"), "confirmed")
+# Second probe set. The evidence and the expected receipts do not change.
+PARAPHRASES = (
+    "Which weekday was chosen for the moon programme shipment?",
+    "À quelle date arrive la commande du programme Orion ?",
+    "Quelle langue pour mes bilans chaque semaine ?",
+    "Did the last attempt to transform the document work?",
+    "Qui a donné son accord pour le créneau de travaux ?",
+    "Quand la revue de conception a-t-elle été suggérée ?",
+    "Which language is the printer handbook written in?",
+)
+
 UNKNOWN = "Who booked the ferry to Capri?"
 MAX_LINE = 1 << 20
 
@@ -139,6 +150,8 @@ def run(client):
     commits.append(drain() if corrected else False)
     active = [CORRECTION, *CASES[1:]]
     receipts["m1"] = new if corrected else None
+    if sys.argv[2:] == ["--paraphrases"]:
+        active = [(c[0], c[1], c[2], q, *c[4:]) for c, q in zip(active, PARAPHRASES, strict=True)]
     hits = [probe(c[0], c[3], c, receipts[c[0]]) for c in active]
     probe("historical", "vendredi")
     abstained = probe("unanswerable", UNKNOWN)
@@ -174,8 +187,8 @@ def timeout(*_):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or not os.path.isabs(sys.argv[1]):
-        raise SystemExit("python3 -I scripts/native-memory/replay.py /absolute/path/to/memory-trial")
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--paraphrases"]) or not os.path.isabs(sys.argv[1]):
+        raise SystemExit("python3 -I scripts/native-memory/replay.py /absolute/path/to/memory-trial [--paraphrases]")
     signal.signal(signal.SIGALRM, timeout)
     with tempfile.TemporaryDirectory() as work:
         started = time.perf_counter()
@@ -189,5 +202,6 @@ if __name__ == "__main__":
             finally:
                 if child.poll() is None:
                     child.kill()
+    report["paraphrases"] = bool(sys.argv[2:])
     report["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
     print(json.dumps(report, sort_keys=True))
