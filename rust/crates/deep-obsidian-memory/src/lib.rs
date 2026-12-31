@@ -55,6 +55,17 @@ pub enum Status {
     Retracted,
 }
 
+/// Evidence for the lookup path only. This declaration did not author
+/// the retrieved statement, which keeps its own sources and time interval.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AliasEvidence {
+    pub source: Source,
+    pub value: String,
+    pub by: String,
+    pub time: Timeline,
+}
+
 /// A validated assertion. Providers cannot attach note data.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -66,6 +77,8 @@ pub struct Fact {
     pub status: Status,
     pub by: String,
     pub sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_evidence: Option<AliasEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

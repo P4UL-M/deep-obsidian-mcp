@@ -114,7 +114,11 @@ pub(crate) fn rank_window(
             continue;
         }
         let semantic = similarity.filter(|s| *s >= floor);
-        if lexical.is_none() && semantic.is_none() && candidate.graph < 2 {
+        if lexical.is_none()
+            && semantic.is_none()
+            && candidate.graph < 2
+            && candidate.fact.alias_evidence.is_none()
+        {
             continue;
         }
         eligible.push(Evidence {
@@ -126,6 +130,13 @@ pub(crate) fn rank_window(
         });
     }
 
+    // A verified, explicit alternate name supplies one lexical-equivalent
+    // vote. It never feeds another round of expansion.
+    vote(
+        &mut eligible,
+        |e| e.fact.alias_evidence.as_ref().map(|_| 1),
+        |_| 1.,
+    );
     // Keep remote scales, note pointers and wall time out of the computation.
     // Positive finite cosine bits sort in numeric order. A borderline vector
     // should contribute less than a near-exact paraphrase even at rank one.
@@ -190,6 +201,7 @@ mod tests {
                 value: value.into(),
                 status: Status::Confirmed,
                 by: "operator".into(),
+                alias_evidence: None,
                 sources: vec![Source {
                     source_id: id.into(),
                     revision: "r1".into(),

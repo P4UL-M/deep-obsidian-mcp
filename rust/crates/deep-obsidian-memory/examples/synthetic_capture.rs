@@ -86,6 +86,7 @@ fn extract(row: &Evidence) -> Result<Fact, Error> {
         value: quote.to_owned(),
         status,
         by,
+        alias_evidence: None,
         sources: vec![row.source.clone()],
         project_id: None,
         conflict_group: None,

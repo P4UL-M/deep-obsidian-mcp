@@ -642,3 +642,131 @@ async fn held_out_bilingual_receipts() {
     assert_eq!(extracted, 6);
     assert_eq!(attributed, 6);
 }
+
+/// Real HTTP, session permissions, worker and SQLite. Only the extraction
+/// endpoint is scripted, so the ranking probe cannot pass via embeddings.
+#[tokio::test]
+async fn explicit_alias_requires_a_live_receipt_in_the_same_profile() {
+    let fixture = Fixture::new(Role::Reader).await;
+    let control = fixture.state.control.as_ref().unwrap();
+    let owner = control.create_session(&fixture.paul, 180).unwrap();
+    let reader = control.create_session(&fixture.laura, 180).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = [
+        (
+            "shared",
+            "target",
+            "Project Brume starts Tuesday.",
+            vec!["Brume"],
+        ),
+        (
+            "shared",
+            "other",
+            "Le robot Brume mesure la pression.",
+            vec!["Brume"],
+        ),
+        (
+            "paul",
+            "private",
+            "Project Brume opens Saturday.",
+            vec!["Brume"],
+        ),
+        (
+            "shared",
+            "names",
+            "Le projet Brume est aussi appelé Nimbus.",
+            vec!["Brume", "Nimbus"],
+        ),
+        (
+            "shared",
+            "names",
+            "Project Brume is also known as Cirrus.",
+            vec!["Brume", "Cirrus"],
+        ),
+        (
+            "shared",
+            "names",
+            "Project Brume opens tomorrow.",
+            vec!["Brume"],
+        ),
+    ];
+    let model = Model::spawn(inputs.iter().map(|(_,_,_,names)| {
+        json!({"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":names}]}).to_string()
+    }).collect());
+    let http = Http::start(
+        fixture
+            .state
+            .clone()
+            .with_memory_sandbox(
+                dir.path(),
+                BINDINGS,
+                OpenAiExtractor::new(&model.url, "synthetic").unwrap(),
+                None,
+            )
+            .unwrap(),
+    )
+    .await;
+    let mut receipts: Vec<Value> = vec![];
+    for (i, (dest, key, quote, _)) in inputs.iter().enumerate() {
+        let mut args = json!({"destination":dest,"messageId":key,"text":quote});
+        if i >= 4 {
+            args["parent"] = receipts.last().unwrap().clone();
+        }
+        let receipt = http.call(&owner, "capture", args).await;
+        receipts.push(structured(&receipt)["source"].clone());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let r = http
+                    .call(&owner, "memory_status", json!({"destination":dest}))
+                    .await;
+                let state = structured(&r);
+                assert_eq!(state["exhausted"], 0);
+                if state["leased"] == 0 && state["queued"] == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+        model.assert_delta("user", quote);
+        if i == 2 || i >= 4 {
+            let r = http
+                .call(&reader, "recall", json!({"query":"Nimbus"}))
+                .await;
+            assert_eq!(structured(&r)["facts"], json!([]));
+        }
+        if i == 3 || i == 4 {
+            let q = if i == 3 { "Nimbus" } else { "Cirrus" };
+            for session in [&owner, &reader] {
+                let r = http.call(session, "recall", json!({"query":q})).await;
+                let hits = structured(&r)["facts"].as_array().unwrap();
+                assert_eq!(hits.len(), 2, "{hits:?}");
+                let target = hits.iter().find(|f| f["value"] == inputs[0].2).unwrap();
+                assert_eq!(target["sources"], json!([receipts[0]]));
+                assert_eq!(target["aliasEvidence"]["source"], receipts[i]);
+                assert_eq!(target["aliasEvidence"]["value"], *quote);
+                assert_eq!(target["aliasEvidence"]["by"], "user");
+                assert_eq!(target["by"], "user");
+                assert_eq!(target["vaultId"], BINDINGS[2].1);
+                assert!(hits.iter().any(|f| f["sources"] == json!([receipts[i]])));
+            }
+        }
+        if i == 3 {
+            control.revoke("laura", "shared").unwrap();
+            let r = http
+                .call(&reader, "recall", json!({"query":"Nimbus"}))
+                .await;
+            assert_eq!(structured(&r)["facts"], json!([]));
+            control
+                .grant("laura", "shared", Role::Reader, &["shared".into()])
+                .unwrap();
+        }
+    }
+    let r = http
+        .call(&reader, "recall", json!({"query":"Cirrus"}))
+        .await;
+    assert_eq!(structured(&r)["facts"], json!([]));
+    http.stop().await;
+    model.close();
+}

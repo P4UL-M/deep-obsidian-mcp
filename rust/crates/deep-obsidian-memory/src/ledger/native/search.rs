@@ -1,4 +1,4 @@
-use super::NativeMemory;
+use super::{entities, NativeMemory};
 use crate::{
     fusion::{rank_window, Candidate},
     ledger::{evidence, Error, Result},
@@ -87,12 +87,13 @@ fn search(
     let mut statement=db.prepare(
         "SELECT a.id,a.source,a.revision,a.start_byte,a.end_byte,a.kind,a.status,a.conflict_group,
                 m.project_id,child.recorded_at,CASE WHEN encoder=?1 THEN vector END,
-                r.valid_from,r.valid_until,profile.signature
+                r.valid_from,r.valid_until,profile.signature,e.kind,e.name,e.alias
          FROM assertions a
          JOIN revisions r USING(vault,source,revision)
          JOIN messages m USING(vault,source)
          LEFT JOIN revisions child ON child.vault=r.vault AND child.source=r.source AND child.parent=r.revision
          LEFT JOIN preferences profile ON profile.assertion=a.id
+         LEFT JOIN entity_subjects e ON e.assertion=a.id
          WHERE a.vault=?2 AND m.head IS NOT NULL AND (?3 IS NULL OR m.project_id=?3)
            AND r.recorded_at<=?4 AND (child.recorded_at IS NULL OR ?4<child.recorded_at)
            AND (r.valid_from IS NULL OR r.valid_from<=?7)
@@ -111,6 +112,8 @@ fn search(
     let mut mentions = db.prepare("SELECT name FROM mentions WHERE assertion=?")?;
     let mut candidates = Vec::new();
     let mut names = Vec::new();
+    let mut authors = Vec::new();
+    let mut subjects = Vec::new();
     let mut supports = BTreeMap::new();
     let mut seeds = BTreeMap::<String, BTreeSet<usize>>::new();
     let mut partial = terms.len() > 48;
@@ -139,6 +142,7 @@ fn search(
             status: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|_| Error::Storage)?,
             by: proof.speaker.label().to_string(),
             sources: vec![source],
+            alias_evidence: None,
             project_id: row.get(8)?,
             conflict_group: row.get(7)?,
             time: Timeline {
@@ -148,9 +152,19 @@ fn search(
                 valid_until: row.get(12)?,
             },
         };
+
+        subjects.push(match row.get::<_, Option<String>>(14)? {
+            Some(kind) => Some(entities::Subject {
+                kind,
+                name: row.get(15)?,
+                alias: row.get(16)?,
+            }),
+            None => None,
+        });
         if let Some(signature) = row.get::<_, Option<Vec<u8>>>(13)? {
-            supports.insert(fact.id.clone(), (proof.contributor, signature));
+            supports.insert(fact.id.clone(), (proof.contributor.clone(), signature));
         }
+        authors.push(proof.contributor);
         let entities = mentions
             .query_map([id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -170,14 +184,27 @@ fn search(
             graph: 0,
         });
     }
-    for (index, row) in candidates.iter_mut().enumerate() {
-        row.graph = names[index]
+    // A repeated surface mention is weak ranking context, never a way
+    // around missing or ambiguous identity evidence on a name lookup.
+    let single_name = entities::name_lookup(&query.query);
+    for index in 0..candidates.len() {
+        let row = &candidates[index];
+        let count = names[index]
             .iter()
             .filter_map(|name| seeds.get(name))
             .flatten()
-            .filter(|&&other| other != index)
+            .filter(|&&other| {
+                other != index
+                    && authors[other] == authors[index]
+                    && candidates[other].fact.project_id == row.fact.project_id
+                    && candidates[other].fact.by == row.fact.by
+            })
             .collect::<BTreeSet<_>>()
             .len();
+        candidates[index].graph = if single_name { count.min(1) } else { count };
+    }
+    if !partial && single_name {
+        entities::resolve(&query.query, &subjects, &authors, &mut candidates);
     }
     let facts = rank_window(&query.query, vector, candidates, !partial);
     // Consolidate identical, independently evidenced preferences within the

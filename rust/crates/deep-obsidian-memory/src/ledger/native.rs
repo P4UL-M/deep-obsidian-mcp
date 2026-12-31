@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+mod entities;
 mod search;
 mod worker;
 pub use worker::Worker;
@@ -281,6 +282,7 @@ fn project(
                 params![id, super::digest(&normalized)],
             )?;
         }
+        entities::index(db, id, claim, quote)?;
         for label in &claim.entities {
             let name = label
                 .split_whitespace()
