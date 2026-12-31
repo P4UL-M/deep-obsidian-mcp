@@ -6,7 +6,7 @@ mod vectors;
 pub use extract::OpenAiExtractor;
 pub use vectors::Encoder;
 mod matcher;
-pub use ledger::{NativeMemory, Outcome, Progress};
+pub use ledger::{NativeMemory, Outcome, Progress, Worker};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

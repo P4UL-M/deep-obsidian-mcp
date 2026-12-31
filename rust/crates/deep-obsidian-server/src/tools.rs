@@ -4228,6 +4228,19 @@ async fn call_tool_scoped(
     } else {
         state
     };
+    if let Some(memory) = state
+        .native_memory
+        .as_ref()
+        .filter(|_| crate::native_memory::handles(name))
+    {
+        state
+            .check_tool(name, arguments)
+            .map_err(|_| "memory access denied")?;
+        return memory
+            .call(state, name, arguments)
+            .await
+            .map(json_text_result);
+    }
     let prepared = state
         .prepare_arguments(name, arguments)
         .map_err(|e| e.to_string())?;
@@ -7001,6 +7014,7 @@ mod tests {
                 vault_path.join("definitely-missing-rg"),
             ));
         let state = AppState {
+            native_memory: None,
             mutation_locks: crate::locks::MutationLockRegistry::shared(),
             live: std::sync::Arc::default(),
             cursors: std::sync::Arc::default(),

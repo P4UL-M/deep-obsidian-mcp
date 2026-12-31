@@ -23,6 +23,8 @@ mod mutation_gate;
 
 #[path = "support/memory_access.rs"]
 mod memory_access;
+#[path = "support/native_http.rs"]
+mod native_http;
 
 struct Fixture {
     base: PathBuf,
