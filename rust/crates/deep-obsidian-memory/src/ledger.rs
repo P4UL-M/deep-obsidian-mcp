@@ -195,7 +195,7 @@ impl Ledger {
             (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
                 tx.execute_batch(include_str!("ledger/schema.sql"))?;
             }
-            (1_146_047_794, 1..=3) => (),
+            (1_146_047_794, 1..=4) => (),
             _ => return Err(Error::Storage),
         }
         if identity.1 < 2 {
@@ -203,6 +203,9 @@ impl Ledger {
         }
         if identity.1 < 3 {
             tx.execute_batch(include_str!("ledger/entities.sql"))?;
+        }
+        if identity.1 < 4 {
+            tx.execute_batch(include_str!("ledger/causes.sql"))?;
         }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;

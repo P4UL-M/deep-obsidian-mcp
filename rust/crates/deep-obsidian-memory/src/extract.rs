@@ -30,6 +30,13 @@ user: 1. Where is it?
 {"claims":[]}
 Return exactly one JSON object."#;
 
+const RELATIONS: &str = r#"Return claims plus a causes array. Each cause, effect and proof is a different original sentence number, selected in claims as a confirmed observation. The proof must state the effect BECAUSE the cause, repeating both sentences literally. Never link mere chronology, speculation or negation. Use [] when unsupported.
+user: 1. The fan stopped. 2. The room heated up. 3. The room heated up because the fan stopped.
+{"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]},{"quote":2,"kind":"observation","status":"confirmed","group":null,"entities":[]},{"quote":3,"kind":"observation","status":"confirmed","group":null,"entities":[]}],"causes":[{"cause":1,"effect":2,"proof":3}]}
+user: 1. Le bus arrive. 2. Ensuite la place se vide.
+{"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]},{"quote":2,"kind":"observation","status":"confirmed","group":null,"entities":[]}],"causes":[]}
+Return exactly one JSON object."#;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Claim {
     pub span: Range<usize>,
@@ -38,6 +45,8 @@ pub struct Claim {
     /// Local to this response and present only for a complete dispute.
     pub group: Option<usize>,
     pub entities: Vec<String>,
+    /// Byte spans of two distinct selected assertions in this same delta.
+    pub(crate) causal: Option<(Range<usize>, Range<usize>)>,
 }
 
 #[derive(Clone)]
@@ -45,6 +54,7 @@ pub struct OpenAiExtractor {
     client: Client,
     endpoint: Url,
     pub(crate) model: String,
+    causal_links: bool,
 }
 
 impl OpenAiExtractor {
@@ -77,7 +87,14 @@ impl OpenAiExtractor {
             client,
             endpoint,
             model: model.to_owned(),
+            causal_links: false,
         })
+    }
+
+    /// Opt in only with a model configured for the extended extraction schema.
+    pub fn with_causal_links(mut self) -> Self {
+        self.causal_links = true;
+        self
     }
 
     /// The ledger row must be freshly authorized for this local model. No
@@ -102,6 +119,11 @@ impl OpenAiExtractor {
             .collect::<Vec<_>>()
             .join("\n");
         let approved = format!("{speaker}: {sentences}");
+        let instructions = if self.causal_links {
+            format!("{INSTRUCTIONS}\n{RELATIONS}")
+        } else {
+            INSTRUCTIONS.to_owned()
+        };
         let mut response = self
             .client
             .post(self.endpoint.clone())
@@ -111,7 +133,7 @@ impl OpenAiExtractor {
                 "stream":false,
                 "response_format":{"type":"json_object"},
                 "messages":[
-                    {"role":"system","content":INSTRUCTIONS},
+                    {"role":"system","content":instructions},
                     {"role":"user","content":approved}
                 ]
             }))
@@ -132,7 +154,7 @@ impl OpenAiExtractor {
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse(&bytes, evidence)
+        parse(&bytes, evidence, self.causal_links)
     }
 }
 
@@ -156,7 +178,7 @@ struct Message {
     function_call: Option<serde_json::Value>,
 }
 
-fn parse(bytes: &[u8], evidence: &Evidence) -> Result<Vec<Claim>, Unavailable> {
+fn parse(bytes: &[u8], evidence: &Evidence, causal_links: bool) -> Result<Vec<Claim>, Unavailable> {
     let Completion { choices: [choice] } =
         serde_json::from_slice(bytes).map_err(|_| Unavailable)?;
     let message = choice.message;
@@ -178,5 +200,5 @@ fn parse(bytes: &[u8], evidence: &Evidence) -> Result<Vec<Claim>, Unavailable> {
     } else {
         content
     };
-    validate::claims(json, evidence)
+    validate::claims(json, evidence, causal_links)
 }

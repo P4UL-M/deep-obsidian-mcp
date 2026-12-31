@@ -134,3 +134,34 @@ The owner retrieved a competing private date. A reader with only the shared
 grant saw neither that date nor its receipt. Returned excerpts about two
 successive events stayed grounded in their sources. This checks the facts
 exposed by MCP and leaves internal causal reasoning unevaluated.
+
+## Opt-in causal declarations
+
+`OpenAiExtractor::with_causal_links()` requests an additional top-level
+`causes` array. Every item has three distinct, 1-based original sentence
+numbers called `cause`, `effect` and `proof`. Each must also be selected as a
+confirmed user observation. Use an empty array for temporal order alone.
+An unsupported edge rejects the projection. The validator never creates
+an edge the extractor omitted.
+
+A single approved revision must contain all three observations. The third
+statement must repeat the effect followed by “because” or “parce que” and
+the cause. Case and a final period may vary. The returned proof fact carries
+`causalLink.causeId` and `causalLink.effectId` scoped to its own receipt.
+These identify the selected facts even if the response budget omits a fact.
+This records the speaker's attribution. Independent verification of physical
+causation, links between messages and traversal beyond this edge are outside
+this trial. Corrections replace the visible revision as a unit. The v4 sandbox
+migration starts with an empty edge table.
+
+To exercise the authenticated HTTP path, export the two local chat settings
+above. The optional ignored test needs a loopback model supporting the extended
+schema. The local adapter used the earlier constrained decoder with a required
+`causes` array of zero to 16 triples of positive one- or two-digit indices.
+The grammar admits reversed and unsupported references for the validator to
+reject. It receives no labels for the trial inputs.
+
+```sh
+cargo test --locked -p deep-obsidian-server --test multiuser \
+  native_http::live_causal_receipts_through_authenticated_mcp -- --ignored --nocapture
+```

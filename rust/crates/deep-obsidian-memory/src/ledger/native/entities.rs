@@ -148,6 +148,7 @@ mod tests {
         let quote = "Project Atlas is also known as Orage.";
         let mut claim = Claim {
             span: 0..quote.len(),
+            causal: None,
             kind: Kind::Observation,
             status: Status::Confirmed,
             group: None,
