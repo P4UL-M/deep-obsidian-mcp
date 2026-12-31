@@ -89,6 +89,17 @@ async fn restarted_workers_commit_each_support_once_and_keep_users_distinct() {
         model.assert_delta("user", TEXT);
     }
     assert_eq!(store.progress(&vault, "a", permit).unwrap().committed, 2);
+    // A provider outage at query time must not hide a successful local
+    // keyword match or misrepresent the result as complete.
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/embeddings", socket.local_addr().unwrap());
+    drop(socket);
+    let fallback = store
+        .clone()
+        .with_encoder(deep_obsidian_memory::Encoder::new(&endpoint, "absent").unwrap());
+    let partial = fallback.recall(&vault, &query(10), 12).await.unwrap();
+    assert!(partial.partial);
+    assert!(!partial.facts.is_empty());
     assert_eq!(
         store
             .work_one(&vault, "a", &extractor, permit)

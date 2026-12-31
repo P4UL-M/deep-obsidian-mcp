@@ -60,6 +60,19 @@ impl Profiles {
         Ok(profiles)
     }
 
+    /// The same storage may have more than one alias. Reordering aliases
+    /// must never bind old jobs or facts to a different storage incarnation.
+    pub(super) fn fingerprint(&self) -> Result<[u8; 32], Denied> {
+        use sha2::{Digest, Sha256};
+        let mut storage = BTreeMap::new();
+        for mount in self.root.router.mounts() {
+            let vault = self.bindings.get(&mount.id).ok_or(Denied)?;
+            storage.insert(&vault.0, mount.backend.storage_id());
+        }
+        let bytes = serde_json::to_vec(&storage).map_err(|_| Denied)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
     fn control(&self) -> Result<&ControlStore, Denied> {
         self.root.control.as_ref().ok_or(Denied)
     }

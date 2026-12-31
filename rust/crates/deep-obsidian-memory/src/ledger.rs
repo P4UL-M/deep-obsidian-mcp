@@ -13,7 +13,7 @@ use std::{fs::OpenOptions, ops::Range, path::Path, time::Duration};
 mod jobs;
 mod native;
 pub use jobs::Lease;
-pub use native::{NativeMemory, Outcome, Progress};
+pub use native::{NativeMemory, Outcome, Progress, Worker};
 
 #[cfg(test)]
 mod tests;

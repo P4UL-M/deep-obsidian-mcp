@@ -11,8 +11,8 @@ use std::time::Duration;
 use trial_model::Model;
 
 const BINDINGS: &[(&str, &str)] = &[("paul", "v1"), ("laura", "v2"), ("shared", "v3")];
-const PRIVATE: &str = "Launch on Friday";
-const SHARED: &str = "Launch on Monday";
+const PRIVATE: &str = "Decision: Launch on Friday";
+const SHARED: &str = "Decision: Launch on Monday";
 
 struct Http {
     endpoint: String,
@@ -108,7 +108,7 @@ impl Http {
             assert_eq!(hit["kind"], "decision");
             assert_eq!(hit["status"], "confirmed");
         }
-        assert!(!response.to_string().contains("Did it ship?"));
+
         result["facts"].clone()
     }
 
@@ -119,7 +119,8 @@ impl Http {
         id: &str,
         quote: &str,
     ) -> Source {
-        let text = format!("{quote}. Did it ship?");
+        let text = format!("{quote}.");
+        let started = std::time::Instant::now();
         let response = self
             .call(
                 session,
@@ -127,6 +128,7 @@ impl Http {
                 json!({"destination":destination,"messageId":id,"text":text}),
             )
             .await;
+        let receipt_time = started.elapsed();
         let source: Source =
             serde_json::from_value(structured(&response)["source"].clone()).unwrap();
         assert!(!source.source_id.is_empty() && !source.revision.is_empty());
@@ -134,6 +136,18 @@ impl Http {
         // Capture is a durable acknowledgement. Never drive the worker directly.
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
+                // A serialized model endpoint can delay query encoding while
+                // the worker is writing. Inspect the durable lifecycle state
+                // instead of repeatedly embedding a poll query.
+                let status = self
+                    .call(session, "memory_status", json!({"destination":destination}))
+                    .await;
+                let stats = structured(&status);
+                assert_eq!(stats["exhausted"], 0, "model output repeatedly rejected");
+                if stats["leased"] != 0 || stats["queued"] != 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
                 let hits = self.recall(session).await;
                 if hits
                     .as_array()
@@ -148,6 +162,11 @@ impl Http {
         })
         .await
         .expect("worker did not publish approved evidence");
+        eprintln!(
+            "synthetic MCP capture receipt {:?}, first visible recall {:?}",
+            receipt_time,
+            started.elapsed()
+        );
         source
     }
 }
@@ -217,6 +236,16 @@ async fn exercise(live: Option<OpenAiExtractor>) {
         }]})
         .to_string()
     };
+    let encoder = live
+        .as_ref()
+        .and_then(|_| std::env::var("MEMORY_TRIAL_EMBEDDINGS_URL").ok())
+        .map(|url| {
+            deep_obsidian_memory::Encoder::new(
+                &url,
+                &std::env::var("MEMORY_TRIAL_EMBEDDINGS_NAME").unwrap(),
+            )
+            .unwrap()
+        });
     let mock = live
         .is_none()
         .then(|| Model::spawn(vec![response(PRIVATE), response(SHARED)]));
@@ -226,7 +255,7 @@ async fn exercise(live: Option<OpenAiExtractor>) {
         fixture
             .state
             .clone()
-            .with_memory_sandbox(state.path(), BINDINGS, extractor.clone(), None)
+            .with_memory_sandbox(state.path(), BINDINGS, extractor.clone(), encoder.clone())
             .unwrap()
     };
     let http = Http::start(start()).await;
@@ -269,19 +298,42 @@ async fn exercise(live: Option<OpenAiExtractor>) {
     }
 
     let private = http.capture(&owner, "paul", "private-1", PRIVATE).await;
+    let replay = json!({"destination":"paul","messageId":"private-1","text":format!("{PRIVATE}.")});
+    let duplicate = http.call(&owner, "capture", replay.clone()).await;
+    assert_eq!(structured(&duplicate)["source"], json!(private));
+    let mut divergent = replay;
+    divergent["text"] = json!("Decision: Launch on Saturday.");
+    denied(&http.call(&owner, "capture", divergent).await);
+    let status = http
+        .call(&owner, "memory_status", json!({"destination":"paul"}))
+        .await;
+    assert_eq!(structured(&status)["committed"], 1);
+    assert_eq!(structured(&status)["queued"], 0);
+    denied(
+        &http
+            .call(&member, "memory_status", json!({"destination":"paul"}))
+            .await,
+    );
+    denied(
+        &http
+            .call(&owner, "recall", json!({"query":"Launch","vault":"v2"}))
+            .await,
+    );
     if let Some(model) = &mock {
-        model.assert_delta("user", &format!("{PRIVATE}. Did it ship?"));
+        model.assert_delta("user", &format!("{PRIVATE}."));
         model.assert_idle();
     }
     let shared = http.capture(&owner, "shared", "shared-1", SHARED).await;
     assert_ne!(private, shared);
     if let Some(model) = &mock {
-        model.assert_delta("user", &format!("{SHARED}. Did it ship?"));
+        model.assert_delta("user", &format!("{SHARED}."));
     }
     let both = [("v1", PRIVATE, &private), ("v3", SHARED, &shared)];
     let common = [("v3", SHARED, &shared)];
     assert_facts(&http.recall(&owner).await, &both);
+    let read_at = std::time::Instant::now();
     let visible = http.recall(&member).await;
+    eprintln!("synthetic MCP shared reader recall {:?}", read_at.elapsed());
     assert_facts(&visible, &common);
     assert!(!visible.to_string().contains(PRIVATE));
 
@@ -302,4 +354,84 @@ async fn exercise(live: Option<OpenAiExtractor>) {
     if let Some(model) = mock {
         model.close();
     }
+}
+
+/// A checked receipt survives an unavailable worker. The next HTTP instance
+/// must discover the queued job even when the caller never retries capture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_delta_survives_restart_and_rechecks_its_contributor() {
+    let fixture = Fixture::new(Role::Editor).await;
+    let control = fixture.state.control.as_ref().unwrap();
+    let owner = control.create_session(&fixture.paul, 180).unwrap();
+    let member = control.create_session(&fixture.laura, 180).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = |model: &Model, bindings: &[(&str, &str)]| {
+        fixture.state.clone().with_memory_sandbox(
+            state.path(),
+            bindings,
+            OpenAiExtractor::new(&model.url, "fixture").unwrap(),
+            None,
+        )
+    };
+    let invalid = Model::spawn(vec![json!({"claims":[{
+        "quote":2,"kind":"observation","status":"confirmed","group":null,"entities":[]
+    }]})
+    .to_string()]);
+    let http = Http::start(host(&invalid, BINDINGS).unwrap()).await;
+    let args = json!({"destination":"shared","messageId":"pending","text":format!("{SHARED}. Did it ship?")});
+    let accepted = http.call(&member, "capture", args).await;
+    let receipt: Source = serde_json::from_value(structured(&accepted)["source"].clone()).unwrap();
+    invalid.wait_for_delta("user", &format!("{SHARED}.\n2. Did it ship?"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = http
+                .call(&member, "memory_status", json!({"destination":"shared"}))
+                .await;
+            let info = structured(&status);
+            assert_eq!(info["committed"], 0);
+            if info["queued"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rejected batch must leave a durable job");
+    assert_facts(&http.recall(&owner).await, &[]);
+    control.revoke("laura", "shared").unwrap();
+    http.stop().await;
+    invalid.close();
+
+    let model = Model::spawn(vec![json!({"claims":[{
+        "quote":1,"kind":"decision","status":"confirmed","group":null,"entities":["Launch"]
+    }]})
+    .to_string()]);
+    let mut switched = BINDINGS.to_vec();
+    switched[0].1 = "v3";
+    switched[2].1 = "v1";
+    assert!(
+        host(&model, &switched).is_err(),
+        "reused state under another binding"
+    );
+    let blocked = Http::start(host(&model, BINDINGS).unwrap()).await;
+    assert_facts(&blocked.recall(&owner).await, &[]);
+    model.assert_idle();
+    control
+        .grant("laura", "shared", Role::Editor, &["shared".into()])
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let response = blocked.recall(&owner).await;
+            if !response.as_array().unwrap().is_empty() {
+                assert_facts(&response, &[("v3", SHARED, &receipt)]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .expect("an authorized pending job must resume on its own");
+    model.assert_delta("user", &format!("{SHARED}.\n2. Did it ship?"));
+    blocked.stop().await;
+    model.close();
 }

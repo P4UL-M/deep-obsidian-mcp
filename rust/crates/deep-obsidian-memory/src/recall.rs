@@ -263,16 +263,16 @@ pub async fn recall(
     }
     let vaults = authorized(policy, scope)?;
     let deadline = tokio::time::Instant::now() + DEADLINE;
-    let mut calls = stream::iter(vaults.iter())
+    let mut calls = stream::iter(vaults.iter().cloned())
         .map(|vault| async move {
-            if !policy.readable()?.contains(vault) {
+            if !policy.readable()?.contains(&vault) {
                 return Err(Denied);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok((vault, None));
             }
             let result =
-                tokio::time::timeout_at(deadline, provider.recall(vault, query, PER_VAULT)).await;
+                tokio::time::timeout_at(deadline, provider.recall(&vault, query, PER_VAULT)).await;
             Ok((vault, result.ok().and_then(Result::ok)))
         })
         .buffer_unordered(MAX_IN_FLIGHT);
@@ -281,7 +281,7 @@ pub async fn recall(
     while let Some(result) = calls.next().await {
         let (vault, page) = result.map_err(|_: Denied| RecallError::Denied)?;
         let partial = page.as_ref().is_none_or(|p| p.partial);
-        let facts = page.and_then(|p| validate(vault, query, p));
+        let facts = page.and_then(|p| validate(&vault, query, p));
         if partial || facts.is_none() {
             response.partial = true;
             response.incomplete.push(vault.clone());

@@ -12,6 +12,7 @@ pub mod locks;
 pub mod mcp;
 pub mod mounts;
 pub mod multiuser;
+mod native_memory;
 pub mod oauth;
 pub mod prompts;
 pub mod protocol;

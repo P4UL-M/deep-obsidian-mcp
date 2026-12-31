@@ -498,7 +498,8 @@ fn upload_base_url(config: &ResolvedServiceConfig) -> String {
     format!("http://{}:{}", host, config.http.port)
 }
 
-pub(crate) fn http_router(config: &ResolvedServiceConfig, state: AppState) -> Router {
+#[doc(hidden)]
+pub fn http_router(config: &ResolvedServiceConfig, state: AppState) -> Router {
     // The upload route alone accepts an upload grant. MCP always requires
     // its original authentication; health/readiness remain open.
     let protected = Router::new()

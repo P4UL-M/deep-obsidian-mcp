@@ -65,6 +65,14 @@ impl Model {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn wait_for_delta(&self, speaker: &str, text: &str) {
+        assert_eq!(
+            self.calls.recv_timeout(Duration::from_secs(5)).unwrap(),
+            json!({"speaker":speaker,"text":text})
+        );
+    }
+
     pub fn assert_delta(&self, speaker: &str, text: &str) {
         assert_eq!(
             self.calls.try_recv().unwrap(),

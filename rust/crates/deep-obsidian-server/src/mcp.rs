@@ -20,6 +20,7 @@ use crate::{prompts, resources, tools};
 pub struct AppState {
     pub(crate) cursors: Arc<crate::cursors::Cursors>,
     pub live: Arc<crate::reload::LiveMounts>,
+    pub(crate) native_memory: Option<Arc<crate::native_memory::Sandbox>>,
     pub control: Option<deep_obsidian_control::ControlStore>,
     pub access: Option<crate::multiuser::Access>,
     pub config: Arc<ResolvedServiceConfig>,
@@ -140,6 +141,7 @@ impl AppState {
         Self {
             live: Arc::default(),
             cursors: Arc::default(),
+            native_memory: None,
             control: None,
             access: None,
             config: Arc::new(config),
@@ -300,6 +302,9 @@ pub async fn handle_request(
                             }
                         } }
                         if state.access.is_some() { definitions.push(crate::multiuser::membership_definition()); }
+                        if state.native_memory.is_some() && state.access.is_some() {
+                            definitions.extend(crate::native_memory::definitions());
+                        }
                         definitions
                     },
                 },

@@ -17,9 +17,15 @@ impl FactProvider for NativeMemory {
         query: &Query,
         limit: usize,
     ) -> std::result::Result<Page, Unavailable> {
-        let vector = match &self.encoder {
-            Some(encoder) => encoder.encode(&[&query.query]).await?.pop(),
-            None => None,
+        // A single-threaded loopback model can be busy projecting the
+        // previous delta. Preserve authorized lexical hits, signal partial
+        // coverage and avoid letting an absent vector settle disputes.
+        let (vector, degraded) = match &self.encoder {
+            Some(encoder) => match encoder.encode(&[&query.query]).await {
+                Ok(mut vectors) => (vectors.pop(), false),
+                Err(_) => (None, true),
+            },
+            None => (None, false),
         };
         let db = self.clone();
         let profile = vault.clone();
@@ -27,7 +33,7 @@ impl FactProvider for NativeMemory {
         tokio::task::spawn_blocking(move || {
             let mut store = db.store()?;
             let tx = store.0.transaction()?;
-            let page = search(
+            let mut page = search(
                 &tx,
                 &profile,
                 &request,
@@ -35,6 +41,7 @@ impl FactProvider for NativeMemory {
                 db.encoder.as_ref().map(|e| e.model.as_str()),
                 vector.as_deref(),
             )?;
+            page.partial |= degraded;
             tx.commit()?;
             Ok::<_, Error>(page)
         })

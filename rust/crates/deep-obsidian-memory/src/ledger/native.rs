@@ -43,6 +43,38 @@ impl NativeMemory {
         })
     }
 
+    /// Bind one isolated database to a trusted set of storage incarnations.
+    /// Refuse to adopt a populated, unbound journal. The operator rotates
+    /// profile IDs whenever a storage incarnation changes, including restores.
+    pub fn open_bound(path: &Path, fingerprint: [u8; 32]) -> Result<Self> {
+        let engine = Self::open(path)?;
+        {
+            let mut store = engine.store()?;
+            let tx = store
+                .0
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS profile_binding (
+                id INTEGER PRIMARY KEY CHECK(id=1), digest BLOB NOT NULL CHECK(length(digest)=32)
+            ) STRICT;",
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO profile_binding(id,digest)
+                        SELECT 1,? WHERE NOT EXISTS(SELECT 1 FROM messages)",
+                [fingerprint],
+            )?;
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM profile_binding WHERE id=1 AND digest=?)",
+                [fingerprint],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Unavailable);
+            }
+            tx.commit()?;
+        }
+        Ok(engine)
+    }
+
     pub fn with_encoder(mut self, encoder: Encoder) -> Self {
         self.encoder = Some(encoder);
         self
