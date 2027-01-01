@@ -151,18 +151,21 @@ still-valid access token. Other authorizations and legacy bearer access remain
 valid. Clients must serialize refresh requests: concurrent reuse also triggers
 revocation. There is no replay grace window.
 
-Refresh families and the hashes of current and spent refresh tokens stay in
-bounded memory (1024 families, 8192 refresh hashes overall). At capacity,
-renewal returns `temporarily_unavailable` without consuming the current refresh
-token. Expired families are pruned. After authorization expiry, replay revocation
-or server restart, the client must repeat browser authorization.
+Refresh families and hashes of current and spent refresh tokens are bounded
+(1024 families, 8192 refresh hashes overall) and durably persisted in the private
+control database. At capacity, renewal returns `temporarily_unavailable` without
+consuming the current refresh token. Expired families are pruned. A valid grant
+survives a normal restart with unchanged configuration; after authorization
+expiry or replay revocation, the client must repeat browser authorization.
 
 ## Operation and security boundaries
 
 Codes and consent requests expire after five minutes; each code is consumed once,
 including failed exchanges. Access tokens expire at the configured lifetime.
-Codes, consent cookies, access tokens and refresh tokens are stored as hashes in bounded memory
-stores. Authorization requires a browser cookie plus a form nonce and an exact
+Codes and consent cookie hashes remain process-local. Access and refresh token
+hashes, absolute expiry, family replay history and authorization metadata are
+persisted transactionally. Raw OAuth tokens and the owner bearer are never
+stored in the database. Authorization requires a browser cookie plus a form nonce and an exact
 same-origin POST. The page disallows framing and scripts, and OAuth responses use
 `Cache-Control: no-store`. Thirty failed password validations within a minute
 temporarily block further consent submissions. Registration and grant stores
@@ -172,13 +175,27 @@ at the proxy for Internet deployments.
 Registered public clients persist in `<indexDir>/oauth-clients.json` (mode 0600 on
 Unix) using atomic replacement. This file contains IDs and allowed redirects, no
 owner secrets or bearer tokens. Keep the index directory private and persistent.
-Codes, access tokens and refresh tokens are invalidated on server restart, and the client must
-reauthorize using its existing registered ID. Removing the client registry and
-restarting requires clients to register again. Removing a specific registered
-client and restarting revokes that client's tokens as all bearer tokens are
-cleared on restart.
+Retain the private `control.sqlite` in the service state directory as well. A
+normal restart preserves unexpired access and refresh tokens (including spent
+refresh hashes), without resetting their absolute lifetimes. In-flight consent
+and authorization codes do not survive restart. Sessions issued by an older
+release were never persisted, so clients must authorize once after upgrading.
+Removing the client registry and restarting requires registration again; removing
+a specific client and restarting invalidates only its grants. Changed issuer,
+resource, owner bearer or lifetime settings invalidate the existing grants;
+disabling OAuth and restarting also clears them. Current account credentials,
+permissions and mode are rechecked on use. A failed durable write returns
+`temporarily_unavailable` and the OAuth authority refuses subsequent token use
+until restart; no token or successful revocation response is returned for an
+unconfirmed commit. Restart after repairing the storage problem and retry an
+unconfirmed revocation. Keep both stores private and do not roll back an old
+control database containing grant state: restoring a pre-revocation backup can
+restore old authorization metadata. After restoring such a backup, rotate the
+owner bearer before starting the service to invalidate restored OAuth grants.
 
-Run one server instance; tokens are not shared across replicas. Publish the
+Run one server instance; tokens are not synchronized across replicas. The grant
+snapshot uses a generation check to refuse stale writes, not to support multiple
+active authorities. Publish the
 discovery endpoints, `/register`, `/authorize` and `/token` through the same HTTPS
 proxy as `/mcp`, and preserve browser `Origin` and cookies. Existing protected-route
 Origin validation still applies to both token types. Browser MCP clients require
@@ -191,8 +208,8 @@ rotation, loss of write permission, or revocation or expiry of the issuing OAuth
 access token/control session. The source authorization is revalidated before the
 upload and before committing staged bytes; its bearer is never returned or
 retained in the grant. Legacy bearer access remains non-expiring until the owner
-rotates the shared secret. Rotation requires restarting the service, which also
-invalidates all issued OAuth tokens and upload grants.
+rotates the shared secret. Rotation requires restarting the service; the changed owner-bearer binding
+invalidates all issued OAuth tokens. Upload grants remain process-local.
 
 Docker's `DO_AUTH_MODE=legacy+oauth`, `DO_OAUTH_ISSUER_URL`, and optional
 `DO_OAUTH_ACCESS_TOKEN_TTL_SECONDS` and `DO_OAUTH_REFRESH_TOKEN_TTL_SECONDS` generate this config on first boot for any

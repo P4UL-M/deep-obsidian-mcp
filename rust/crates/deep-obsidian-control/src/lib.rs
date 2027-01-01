@@ -119,7 +119,8 @@ impl ControlStore {
           CREATE TABLE IF NOT EXISTS control_users(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, default_mount TEXT);
           CREATE TABLE IF NOT EXISTS control_grants(user_id TEXT NOT NULL REFERENCES control_users(id) ON DELETE CASCADE, mount_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('reader','editor','owner')), PRIMARY KEY(user_id,mount_id));
           CREATE TABLE IF NOT EXISTS control_sessions(digest TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES control_users(id) ON DELETE CASCADE, generation INTEGER NOT NULL, expires INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS control_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, actor TEXT NOT NULL, mount_id TEXT, operation TEXT NOT NULL);")?;
+          CREATE TABLE IF NOT EXISTS control_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, actor TEXT NOT NULL, mount_id TEXT, operation TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS control_oauth_grants(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, payload BLOB NOT NULL);")?;
         Ok(Self(Arc::new(Mutex::new(c))))
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -127,6 +128,55 @@ impl ControlStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("control store lock poisoned"))
     }
+    /// Read the OAuth authority's bounded, versioned grant snapshot. The server
+    /// owns its schema; only hashes and authorization metadata belong here.
+    pub fn oauth_grants_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>> {
+        let c = self.lock()?;
+        let row: Option<(u64, Option<Vec<u8>>)> = c.query_row(
+            "SELECT generation,CASE WHEN length(payload)<=8388608 THEN payload ELSE NULL END FROM control_oauth_grants WHERE singleton=1",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        match row {
+            None => Ok(None),
+            Some((generation, Some(payload))) => Ok(Some((generation, payload))),
+            Some((_, None)) => bail!("OAuth grant snapshot exceeds limit"),
+        }
+    }
+
+    /// Compare-and-replace in one SQLite transaction. A second authority or
+    /// stale writer cannot overwrite rotations/revocations it has not observed.
+    pub fn replace_oauth_grants_snapshot(
+        &self,
+        expected: Option<u64>,
+        payload: &[u8],
+    ) -> Result<u64> {
+        if payload.len() > 8 * 1024 * 1024 {
+            bail!("OAuth grant snapshot exceeds limit");
+        }
+        let generation = expected
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("OAuth grant generation exhausted"))?;
+        let mut c = self.lock()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = match expected {
+            Some(prior) => tx.execute("UPDATE control_oauth_grants SET generation=?1,payload=?2 WHERE singleton=1 AND generation=?3", params![generation, payload, prior])?,
+            None => tx.execute("INSERT OR IGNORE INTO control_oauth_grants(singleton,generation,payload) VALUES(1,?1,?2)", params![generation, payload])?,
+        };
+        if changed != 1 {
+            bail!("OAuth grant snapshot changed by another authority");
+        }
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    /// Disablement of OAuth must discard any previously persisted authorization.
+    pub fn clear_oauth_grants_snapshot(&self) -> Result<()> {
+        self.lock()?
+            .execute("DELETE FROM control_oauth_grants WHERE singleton=1", [])?;
+        Ok(())
+    }
+
     /// Record authorization metadata only: callers must never pass credentials or note bodies.
     pub fn record_event(&self, actor: &str, mount: Option<&str>, operation: &str) -> Result<()> {
         if actor.is_empty()

@@ -14,7 +14,7 @@ use deep_obsidian_types::{
     ResolvedServiceConfig, ServiceConfigInput, ServiceEndpoints, TransportMode,
 };
 use futures_util::StreamExt as _;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -594,7 +594,11 @@ readiness reports it as such",
         );
     }
 
+    // Own the service state before restoring, clearing or committing grants.
+    // A competing startup must not write an incumbent authority's snapshot.
+    let control_lock = crate::control::lock(&config).map_err(io::Error::other)?;
     let mut auth_state = resolve_auth_state(&config)?;
+    enforce_auth_exposure(&config, auth_state.enabled)?;
     if let Some(oauth) = auth_state.oauth.take() {
         let oauth = Arc::try_unwrap(oauth)
             .map_err(|_| io::Error::other("OAuth initialization shared too early"))?;
@@ -604,15 +608,23 @@ readiness reports it as such",
                     .control
                     .clone()
                     .ok_or_else(|| io::Error::other("control store missing"))?,
-            ),
+                auth_state
+                    .token
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("OAuth owner bearer missing"))?
+                    .expose_secret(),
+            )?,
         ));
+    } else if let Some(control) = &state.control {
+        control
+            .clear_oauth_grants_snapshot()
+            .map_err(io::Error::other)?;
     }
-    enforce_auth_exposure(&config, auth_state.enabled)?;
 
     let endpoints = build_service_endpoints(&config);
     let state = state.with_auth(auth_state);
     state.start_mount_background();
-    let control = crate::control::start(&state).map_err(io::Error::other)?;
+    let control = crate::control::start_locked(&state, control_lock).map_err(io::Error::other)?;
     let live_state = state.clone();
 
     let router = http_router(&config, state);

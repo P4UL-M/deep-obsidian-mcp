@@ -6,7 +6,7 @@ use std::{
     fs, io,
     path::PathBuf,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -58,7 +58,7 @@ fn refresh_allowed_by_default() -> bool {
     true
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 enum TokenIdentity {
     Classic { revision: Option<u64> },
     User(Principal),
@@ -66,7 +66,9 @@ enum TokenIdentity {
 
 struct AccessToken {
     identity: TokenIdentity,
+    client_id: String,
     expires: Instant,
+    wall_expires: SystemTime,
     family: Option<[u8; 32]>,
 }
 
@@ -74,7 +76,39 @@ struct RefreshFamily {
     identity: TokenIdentity,
     client_id: String,
     expires: Instant,
+    wall_expires: SystemTime,
     current: [u8; 32],
+}
+
+// Only digests and the authorization metadata needed to validate a grant are
+// persisted. In-flight consent and one-use codes remain process-local.
+const GRANT_SCHEMA: u32 = 1;
+#[derive(Serialize, Deserialize)]
+struct PersistedAccess {
+    identity: TokenIdentity,
+    client_id: String,
+    expires: SystemTime,
+    family: Option<[u8; 32]>,
+}
+#[derive(Serialize, Deserialize)]
+struct PersistedFamily {
+    identity: TokenIdentity,
+    client_id: String,
+    expires: SystemTime,
+    current: [u8; 32],
+}
+#[derive(Serialize, Deserialize)]
+struct GrantSnapshot {
+    schema: u32,
+    issuer: String,
+    resource: String,
+    credential_binding: [u8; 32],
+    ttl: Duration,
+    refresh_ttl: Duration,
+    saved_at: SystemTime,
+    tokens: Vec<([u8; 32], PersistedAccess)>,
+    families: Vec<([u8; 32], PersistedFamily)>,
+    refresh_tokens: Vec<([u8; 32], [u8; 32])>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -116,10 +150,14 @@ struct Store {
     refresh_tokens: HashMap<[u8; 32], [u8; 32]>,
     failed_logins: u32,
     failure_window: Instant,
+    grant_generation: Option<u64>,
+    // Any unconfirmed persistence mutation fails closed until restart.
+    persistence_failed: bool,
 }
 
 pub struct OAuthState {
     control: Option<ControlStore>,
+    credential_binding: Option<[u8; 32]>,
     issuer: String,
     resource: String,
     ttl: Duration,
@@ -135,15 +173,23 @@ fn hash(value: &str) -> [u8; 32] {
 impl Store {
     fn prune(&mut self) {
         let now = Instant::now();
+        let wall_now = SystemTime::now();
         self.pending.retain(|_, pending| pending.expires > now);
         self.codes.retain(|_, code| code.expires > now);
         self.families.retain(|_, family| {
-            family.expires > now && self.clients.contains_key(&family.client_id)
+            family.expires > now
+                && family.wall_expires > wall_now
+                && self
+                    .clients
+                    .get(&family.client_id)
+                    .is_some_and(|c| c.allow_refresh)
         });
         self.refresh_tokens
             .retain(|_, family| self.families.contains_key(family));
         self.tokens.retain(|_, token| {
             token.expires > now
+                && token.wall_expires > wall_now
+                && self.clients.contains_key(&token.client_id)
                 && token
                     .family
                     .is_none_or(|family| self.families.contains_key(&family))
@@ -161,9 +207,88 @@ impl Store {
     }
 }
 
+fn invalid_grant_snapshot() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid OAuth grant snapshot")
+}
+
+fn restore_grants(store: &mut Store, saved: GrantSnapshot, wall_now: SystemTime) -> io::Result<()> {
+    if saved.tokens.len() > CAPACITY
+        || saved.families.len() > CAPACITY
+        || saved.refresh_tokens.len() > REFRESH_CAPACITY
+    {
+        return Err(invalid_grant_snapshot());
+    }
+    let now = Instant::now();
+    let deadline = |wall: SystemTime, max: Duration| -> io::Result<Instant> {
+        if wall.duration_since(saved.saved_at).is_ok_and(|d| d > max) {
+            return Err(invalid_grant_snapshot());
+        }
+        now.checked_add(wall.duration_since(wall_now).unwrap_or_default())
+            .ok_or_else(invalid_grant_snapshot)
+    };
+    for (key, family) in saved.families {
+        let value = RefreshFamily {
+            identity: family.identity,
+            client_id: family.client_id,
+            expires: deadline(family.expires, saved.refresh_ttl)?,
+            wall_expires: family.expires,
+            current: family.current,
+        };
+        if store.families.insert(key, value).is_some() {
+            return Err(invalid_grant_snapshot());
+        }
+    }
+    for (key, family) in saved.refresh_tokens {
+        if !store.families.contains_key(&family)
+            || store.refresh_tokens.insert(key, family).is_some()
+        {
+            return Err(invalid_grant_snapshot());
+        }
+    }
+    if store
+        .families
+        .iter()
+        .any(|(key, f)| store.refresh_tokens.get(&f.current) != Some(key))
+    {
+        return Err(invalid_grant_snapshot());
+    }
+    for (key, token) in saved.tokens {
+        let expires = deadline(token.expires, saved.ttl)?;
+        if let Some(family) = token.family {
+            let f = store
+                .families
+                .get(&family)
+                .ok_or_else(invalid_grant_snapshot)?;
+            // Equal absolute expiry can round to the same Instant; the token
+            // must never outlive its own authorization family.
+            if f.identity != token.identity || f.client_id != token.client_id || expires > f.expires
+            {
+                return Err(invalid_grant_snapshot());
+            }
+        }
+        if store
+            .tokens
+            .insert(
+                key,
+                AccessToken {
+                    identity: token.identity,
+                    client_id: token.client_id,
+                    expires,
+                    wall_expires: token.expires,
+                    family: token.family,
+                },
+            )
+            .is_some()
+        {
+            return Err(invalid_grant_snapshot());
+        }
+    }
+    Ok(())
+}
+
 impl OAuthState {
-    /// Config is validated by the config loader. Registration survives restarts;
-    /// grants and bearer tokens deliberately do not.
+    /// Config is validated by the config loader. Registration is independent
+    /// of the private control database; grants are restored by with_control.
     pub fn new(
         config: &OAuthConfig,
         mcp_path: &str,
@@ -193,6 +318,7 @@ impl OAuthState {
         }
         Ok(Self {
             control: None,
+            credential_binding: None,
             issuer: config.issuer_url.clone(),
             resource: format!("{}{mcp_path}", config.issuer_url),
             ttl: Duration::from_secs(config.access_token_ttl_seconds),
@@ -207,6 +333,8 @@ impl OAuthState {
                 refresh_tokens: HashMap::new(),
                 failed_logins: 0,
                 failure_window: Instant::now(),
+                grant_generation: None,
+                persistence_failed: false,
             }),
         })
     }
@@ -215,28 +343,151 @@ impl OAuthState {
         &self.issuer
     }
 
-    /// Bind this authority to live application identities and mode state.
-    pub fn with_control(mut self, control: ControlStore) -> Self {
+    /// Bind the authority to live application identities, mode and the private
+    /// control database. A changed owner bearer, issuer, resource or lifetime
+    /// configuration invalidates the stored grants rather than transferring them.
+    pub fn with_control(mut self, control: ControlStore, owner_bearer: &str) -> io::Result<Self> {
+        let mut digest = Sha256::new();
+        digest.update(b"deep-obsidian-oauth-grant-binding-v1\0");
+        digest.update(owner_bearer.as_bytes());
+        self.credential_binding = Some(digest.finalize().into());
+        let saved = control
+            .oauth_grants_snapshot()
+            .map_err(|_| io::Error::other("cannot read OAuth grant snapshot"))?;
         self.control = Some(control);
-        self
+        if let Some((generation, bytes)) = saved {
+            let saved: GrantSnapshot =
+                serde_json::from_slice(&bytes).map_err(|_| invalid_grant_snapshot())?;
+            if saved.schema != GRANT_SCHEMA {
+                return Err(invalid_grant_snapshot());
+            }
+            // Reject a backwards clock across restart instead of extending grants.
+            let now = SystemTime::now();
+            let matches = saved.issuer == self.issuer
+                && saved.resource == self.resource
+                && Some(saved.credential_binding) == self.credential_binding
+                && saved.ttl == self.ttl
+                && saved.refresh_ttl == self.refresh_ttl
+                && saved.saved_at <= now;
+            let store = self
+                .store
+                .get_mut()
+                .map_err(|_| io::Error::other("OAuth store lock poisoned"))?;
+            store.grant_generation = Some(generation);
+            if matches {
+                restore_grants(store, saved, now)?;
+            }
+            // Persist an empty state for a changed binding so reverting config
+            // on a later restart cannot resurrect the old authorization state.
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| io::Error::other("OAuth store lock poisoned"))?;
+            // Authority is checked against the live control DB on use. Do not
+            // discard grants at startup merely because a control read failed.
+            store.prune();
+            self.persist_grants(&mut store)?;
+        }
+        Ok(self)
     }
 
-    fn identity_is_current(&self, identity: &TokenIdentity) -> bool {
-        match (identity, &self.control) {
-            (TokenIdentity::Classic { revision: None }, None) => true,
+    fn persist_grants(&self, store: &mut Store) -> io::Result<()> {
+        let Some(control) = &self.control else {
+            return Ok(());
+        };
+        let saved_at = SystemTime::now();
+        let now = Instant::now();
+        let snapshot = GrantSnapshot {
+            schema: GRANT_SCHEMA,
+            issuer: self.issuer.clone(),
+            resource: self.resource.clone(),
+            credential_binding: self.credential_binding.ok_or_else(invalid_grant_snapshot)?,
+            ttl: self.ttl,
+            refresh_ttl: self.refresh_ttl,
+            saved_at,
+            tokens: store
+                .tokens
+                .iter()
+                .map(|(key, token)| {
+                    (
+                        *key,
+                        PersistedAccess {
+                            identity: token.identity.clone(),
+                            client_id: token.client_id.clone(),
+                            expires: token
+                                .wall_expires
+                                .min(saved_at + token.expires.saturating_duration_since(now)),
+                            family: token.family,
+                        },
+                    )
+                })
+                .collect(),
+            families: store
+                .families
+                .iter()
+                .map(|(key, family)| {
+                    (
+                        *key,
+                        PersistedFamily {
+                            identity: family.identity.clone(),
+                            client_id: family.client_id.clone(),
+                            expires: family
+                                .wall_expires
+                                .min(saved_at + family.expires.saturating_duration_since(now)),
+                            current: family.current,
+                        },
+                    )
+                })
+                .collect(),
+            refresh_tokens: store
+                .refresh_tokens
+                .iter()
+                .map(|(key, family)| (*key, *family))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|_| invalid_grant_snapshot())?;
+        let generation = control
+            .replace_oauth_grants_snapshot(store.grant_generation, &bytes)
+            .map_err(|_| io::Error::other("cannot commit OAuth grant snapshot"))?;
+        store.grant_generation = Some(generation);
+        Ok(())
+    }
+
+    fn commit_grants(&self, store: &mut Store, response: Response) -> Response {
+        if self.persist_grants(store).is_err() {
+            // Do not return credentials or a successful revocation for a mutation
+            // that did not durably commit. No stale grant may authorize requests
+            // in this process after an uncertain write.
+            store.persistence_failed = true;
+            tracing::error!("OAuth grant persistence failed; OAuth authority requires restart");
+            return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+        }
+        response
+    }
+
+    fn check_identity(&self, identity: &TokenIdentity) -> io::Result<bool> {
+        let result = match (identity, &self.control) {
+            (TokenIdentity::Classic { revision: None }, None) => return Ok(true),
             (
                 TokenIdentity::Classic {
                     revision: Some(revision),
                 },
                 Some(control),
-            ) => {
-                control.enabled().ok() == Some(false) && control.revision().ok() == Some(*revision)
-            }
-            (TokenIdentity::User(principal), Some(control)) => {
-                control.principal_valid(principal).unwrap_or(false)
-            }
-            _ => false,
-        }
+            ) => control.enabled().and_then(|enabled| {
+                if enabled {
+                    Ok(false)
+                } else {
+                    control.revision().map(|current| current == *revision)
+                }
+            }),
+            (TokenIdentity::User(principal), Some(control)) => control.principal_valid(principal),
+            _ => return Ok(false),
+        };
+        result.map_err(|_| io::Error::other("OAuth identity check unavailable"))
+    }
+
+    fn identity_is_current(&self, identity: &TokenIdentity) -> bool {
+        self.check_identity(identity).unwrap_or(false)
     }
 
     fn classic_identity(&self) -> Option<TokenIdentity> {
@@ -253,6 +504,9 @@ impl OAuthState {
 
     fn token_identity_by_digest(&self, digest: &[u8; 32]) -> Option<TokenIdentity> {
         let mut store = self.store.lock().expect("OAuth store lock");
+        if store.persistence_failed {
+            return None;
+        }
         store.prune();
         store.tokens.get(digest).map(|token| token.identity.clone())
     }
@@ -398,18 +652,27 @@ async fn revoke_authorization(
     }
     let digest = hash(secret.expose_secret());
     let mut store = oauth.store.lock().expect("OAuth store lock");
+    if store.persistence_failed {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    }
     store.prune();
     let family = store
         .refresh_tokens
         .get(&digest)
         .copied()
         .or_else(|| store.tokens.get(&digest).and_then(|t| t.family));
-    if let Some(family) = family {
+    let changed = if let Some(family) = family {
         store.revoke_family(family);
+        true
     } else {
-        store.tokens.remove(&digest);
+        store.tokens.remove(&digest).is_some()
+    };
+    let response = secure(StatusCode::OK.into_response());
+    if changed {
+        oauth.commit_grants(&mut store, response)
+    } else {
+        response
     }
-    secure(StatusCode::OK.into_response())
 }
 
 #[derive(Deserialize)]
@@ -871,6 +1134,9 @@ async fn token(
         return error(StatusCode::BAD_REQUEST, "unsupported_grant_type");
     }
     let mut store = oauth.store.lock().expect("OAuth store lock");
+    if store.persistence_failed {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    }
     store.prune();
     if request.grant_type == "refresh_token" {
         return refresh(oauth, &mut store, request);
@@ -925,8 +1191,9 @@ async fn token(
             family,
             RefreshFamily {
                 identity: code.identity.clone(),
-                client_id: request.client_id,
+                client_id: request.client_id.clone(),
                 expires: Instant::now() + oauth.refresh_ttl,
+                wall_expires: SystemTime::now() + oauth.refresh_ttl,
                 current: [0; 32],
             },
         );
@@ -934,7 +1201,8 @@ async fn token(
     } else {
         None
     };
-    issue_tokens(oauth, &mut store, family, code.identity)
+    let response = issue_tokens(oauth, &mut store, family, code.identity, request.client_id);
+    oauth.commit_grants(&mut store, response)
 }
 
 fn refresh(oauth: &OAuthState, store: &mut Store, request: TokenRequest) -> Response {
@@ -952,9 +1220,13 @@ fn refresh(oauth: &OAuthState, store: &mut Store, request: TokenRequest) -> Resp
         .families
         .get(&family_key)
         .expect("pruned refresh family");
-    if !oauth.identity_is_current(&family.identity) {
-        store.revoke_family(family_key);
-        return error(StatusCode::BAD_REQUEST, "invalid_grant");
+    match oauth.check_identity(&family.identity) {
+        Ok(true) => {}
+        Ok(false) => {
+            store.revoke_family(family_key);
+            return oauth.commit_grants(store, error(StatusCode::BAD_REQUEST, "invalid_grant"));
+        }
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
     let identity = family.identity.clone();
     if family.client_id != request.client_id || oauth.refresh_ttl.is_zero() {
@@ -963,7 +1235,7 @@ fn refresh(oauth: &OAuthState, store: &mut Store, request: TokenRequest) -> Resp
     // A spent credential reveals replay. Revoke current refresh and all family access tokens.
     if family.current != token_hash {
         store.revoke_family(family_key);
-        return error(StatusCode::BAD_REQUEST, "invalid_grant");
+        return oauth.commit_grants(store, error(StatusCode::BAD_REQUEST, "invalid_grant"));
     }
     if request
         .resource
@@ -982,7 +1254,8 @@ fn refresh(oauth: &OAuthState, store: &mut Store, request: TokenRequest) -> Resp
     if store.tokens.len() >= CAPACITY || store.refresh_tokens.len() >= REFRESH_CAPACITY {
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     }
-    issue_tokens(oauth, store, Some(family_key), identity)
+    let response = issue_tokens(oauth, store, Some(family_key), identity, request.client_id);
+    oauth.commit_grants(store, response)
 }
 
 fn issue_tokens(
@@ -990,12 +1263,17 @@ fn issue_tokens(
     store: &mut Store,
     family_key: Option<[u8; 32]>,
     identity: TokenIdentity,
+    client_id: String,
 ) -> Response {
     let now = Instant::now();
+    let wall_now = SystemTime::now();
+    let family_remaining = |f: &RefreshFamily| {
+        f.expires
+            .saturating_duration_since(now)
+            .min(f.wall_expires.duration_since(wall_now).unwrap_or_default())
+    };
     let lifetime = family_key.map_or(oauth.ttl, |key| {
-        oauth
-            .ttl
-            .min(store.families[&key].expires.saturating_duration_since(now))
+        oauth.ttl.min(family_remaining(&store.families[&key]))
     });
     if lifetime.is_zero() {
         if let Some(key) = family_key {
@@ -1003,12 +1281,18 @@ fn issue_tokens(
         }
         return error(StatusCode::BAD_REQUEST, "invalid_grant");
     }
+    let wall_expires = wall_now + lifetime;
+    let wall_expires = family_key.map_or(wall_expires, |key| {
+        wall_expires.min(store.families[&key].wall_expires)
+    });
     let access = generate_token();
     store.tokens.insert(
         hash(&access),
         AccessToken {
             identity,
+            client_id,
             expires: now + lifetime,
+            wall_expires,
             family: family_key,
         },
     );
@@ -1019,8 +1303,7 @@ fn issue_tokens(
         let family = store.families.get_mut(&key).expect("refresh family");
         family.current = refresh_hash;
         body["refresh_token"] = json!(refresh);
-        body["refresh_token_expires_in"] =
-            json!(family.expires.saturating_duration_since(now).as_secs());
+        body["refresh_token_expires_in"] = json!(family_remaining(family).as_secs());
         store.refresh_tokens.insert(refresh_hash, key);
     }
     secure(Json(body).into_response())
@@ -1043,6 +1326,7 @@ mod tests {
         client: reqwest::Client,
         oauth: Arc<OAuthState>,
         handle: tokio::task::JoinHandle<()>,
+        retained_listener: Option<std::net::TcpListener>,
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -1094,14 +1378,24 @@ mod tests {
                 None,
             )
             .unwrap()
-            .with_control(control.clone()),
+            .with_control(control.clone(), SECRET)
+            .unwrap(),
         );
         let access = "test-oauth-user-access";
+        oauth.store.lock().unwrap().clients.insert(
+            "upload-test".into(),
+            Client {
+                redirect_uris: vec![REDIRECT.into()],
+                allow_refresh: true,
+            },
+        );
         oauth.store.lock().unwrap().tokens.insert(
             hash(access),
             AccessToken {
                 identity: TokenIdentity::User(principal),
+                client_id: "upload-test".into(),
                 expires: Instant::now() + Duration::from_secs(3600),
+                wall_expires: SystemTime::now() + Duration::from_secs(3600),
                 family: None,
             },
         );
@@ -1177,6 +1471,14 @@ mod tests {
 
     async fn fixture_with_refresh(refresh_ttl: u64) -> Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        start_fixture(listener, refresh_ttl, None).await
+    }
+
+    async fn start_fixture(
+        listener: tokio::net::TcpListener,
+        refresh_ttl: u64,
+        directory: Option<&std::path::Path>,
+    ) -> Fixture {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let config = deep_obsidian_config::normalize_service_config(ServiceConfigInput {
             vault_path: Some(std::env::temp_dir()),
@@ -1185,24 +1487,29 @@ mod tests {
         .unwrap();
         let backends = MountBackends::build(&config);
         let runtimes = MountRuntimes::new(&config, &backends);
-        let oauth = Arc::new(
-            OAuthState::new(
-                &OAuthConfig {
-                    issuer_url: base.clone(),
-                    access_token_ttl_seconds: 3600,
-                    refresh_token_ttl_seconds: refresh_ttl,
-                },
-                "/mcp",
-                None,
-            )
-            .unwrap(),
-        );
-        let state = AppState::with_backends(config, runtimes, &backends).with_auth(AuthState {
+        let control = directory.map(|p| ControlStore::open(p.join("control.sqlite")).unwrap());
+        let oauth = OAuthState::new(
+            &OAuthConfig {
+                issuer_url: base.clone(),
+                access_token_ttl_seconds: 3600,
+                refresh_token_ttl_seconds: refresh_ttl,
+            },
+            "/mcp",
+            directory.map(|p| p.join("oauth-clients.json")),
+        )
+        .unwrap();
+        let oauth = Arc::new(if let Some(control) = &control {
+            oauth.with_control(control.clone(), SECRET).unwrap()
+        } else {
+            oauth
+        });
+        let mut state = AppState::with_backends(config, runtimes, &backends).with_auth(AuthState {
             enabled: true,
             token: Some(secrecy::SecretString::new(SECRET.to_string())),
             oauth: Some(oauth.clone()),
             allowed_origins: Arc::new(vec!["https://allowed.example".into()]),
         });
+        state.control = control;
         let protected = Router::new()
             .route("/mcp", post(|| async { "MCP allowed" }))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -1227,6 +1534,7 @@ mod tests {
                 .unwrap(),
             oauth,
             handle,
+            retained_listener: None,
         }
     }
 
@@ -1889,8 +2197,315 @@ mod tests {
         );
     }
 
+    fn test_directory() -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("dob-oauth-durable-{}", generate_token()));
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    async fn persistent_fixture(directory: &std::path::Path) -> Fixture {
+        // Keep the address reserved across authority teardown; other tests also
+        // choose ephemeral ports and could otherwise claim it between starts.
+        let retained = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        retained.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(retained.try_clone().unwrap()).unwrap();
+        let mut fixture = start_fixture(listener, 3600, Some(directory)).await;
+        fixture.retained_listener = Some(retained);
+        fixture
+    }
+
+    async fn restarted_fixture(mut f: Fixture, directory: &std::path::Path) -> Fixture {
+        let retained = f.retained_listener.take().unwrap();
+        f.handle.abort();
+        let _ = (&mut f.handle).await;
+        drop(f); // Close the old authority and database handle before reopening.
+        let listener = tokio::net::TcpListener::from_std(retained.try_clone().unwrap()).unwrap();
+        let mut fixture = start_fixture(listener, 3600, Some(directory)).await;
+        fixture.retained_listener = Some(retained);
+        fixture
+    }
+
+    async fn grant(f: &Fixture, client: &str) -> serde_json::Value {
+        let code = issue_code(f, client).await;
+        let response = exchange(f, client, &code, VERIFIER, None, REDIRECT).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+
+    async fn refresh_request(f: &Fixture, client: &str, refresh: &str) -> reqwest::Response {
+        f.client
+            .post(format!("{}/token", f.base))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", client),
+                ("refresh_token", refresh),
+            ])
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn access_status(f: &Fixture, token: &str) -> StatusCode {
+        f.client
+            .post(format!("{}/mcp", f.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn persistent_http_authority_preserves_rotation_replay_and_revocation_across_restarts() {
+        let directory = test_directory();
+        let mut f = persistent_fixture(&directory).await;
+        let client = register_client(&f).await;
+        let other_client = register_client(&f).await;
+        let first = grant(&f, &client).await;
+        let other = grant(&f, &other_client).await;
+        let access = first["access_token"].as_str().unwrap();
+        let refresh = first["refresh_token"].as_str().unwrap();
+        let other_access = other["access_token"].as_str().unwrap();
+        let other_refresh = other["refresh_token"].as_str().unwrap();
+        let code = issue_code(&f, &client).await;
+        let snapshot = f
+            .oauth
+            .control
+            .as_ref()
+            .unwrap()
+            .oauth_grants_snapshot()
+            .unwrap()
+            .unwrap()
+            .1;
+        let serialized = String::from_utf8(snapshot).unwrap();
+        for secret in [access, refresh, other_access, other_refresh, &code, SECRET] {
+            assert!(
+                !serialized.contains(secret),
+                "grant snapshot contains plaintext credentials"
+            );
+        }
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(access_status(&f, access).await, StatusCode::OK);
+        assert_eq!(
+            exchange(&f, &client, &code, VERIFIER, None, REDIRECT)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            refresh_request(&f, &other_client, refresh).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let rotated = refresh_request(&f, &client, refresh).await;
+        assert_eq!(rotated.status(), StatusCode::OK);
+        let rotated: serde_json::Value = rotated.json().await.unwrap();
+        assert!(
+            rotated["refresh_token_expires_in"].as_u64().unwrap()
+                <= first["refresh_token_expires_in"].as_u64().unwrap()
+        );
+        let new_access = rotated["access_token"].as_str().unwrap();
+        let new_refresh = rotated["refresh_token"].as_str().unwrap();
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(access_status(&f, new_access).await, StatusCode::OK);
+        assert_eq!(
+            refresh_request(&f, &client, refresh).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(access_status(&f, access).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            access_status(&f, new_access).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            refresh_request(&f, &client, new_refresh).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(access_status(&f, other_access).await, StatusCode::OK);
+        assert_eq!(
+            f.client
+                .post(format!("{}/revoke", f.base))
+                .form(&[("token", other_refresh)])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(
+            access_status(&f, other_access).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            refresh_request(&f, &other_client, other_refresh)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        drop(f);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_multiuser_http_grant_rechecks_current_credential_generation() {
+        use deep_obsidian_control::{Grant, InitialUser, Role};
+        let directory = test_directory();
+        let mut f = persistent_fixture(&directory).await;
+        let control = f.oauth.control.as_ref().unwrap().clone();
+        let created = control
+            .enable(
+                &[InitialUser {
+                    name: "owner".into(),
+                    default_mount: Some("vault".into()),
+                    grants: vec![Grant {
+                        mount_id: "vault".into(),
+                        role: Role::Owner,
+                    }],
+                }],
+                &["vault".into()],
+            )
+            .unwrap();
+        let client = register_client(&f).await;
+        let (nonce, cookie) = begin(&f, &client).await;
+        let login = f
+            .client
+            .post(format!("{}/authorize", f.base))
+            .header(header::ORIGIN, &f.base)
+            .header(header::COOKIE, cookie)
+            .form(&[
+                ("request_id", nonce.as_str()),
+                ("username", "owner"),
+                ("password", created[0].password.expose_secret()),
+                ("decision", "allow"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::SEE_OTHER);
+        let location = Url::parse(login.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let code = location
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let response = exchange(&f, &client, &code, VERIFIER, None, REDIRECT).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant: serde_json::Value = response.json().await.unwrap();
+        let access = grant["access_token"].as_str().unwrap();
+        let refresh = grant["refresh_token"].as_str().unwrap();
+        drop(control);
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(access_status(&f, access).await, StatusCode::OK);
+        assert_eq!(
+            f.oauth.principal(access).unwrap().user_id,
+            created[0].user.id
+        );
+        f.oauth
+            .control
+            .as_ref()
+            .unwrap()
+            .rotate_password("owner")
+            .unwrap();
+        assert_eq!(access_status(&f, access).await, StatusCode::UNAUTHORIZED);
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(access_status(&f, access).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            refresh_request(&f, &client, refresh).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        drop(f);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_does_not_issue_a_new_refresh_or_acknowledge_revocation() {
+        let directory = test_directory();
+        let f = persistent_fixture(&directory).await;
+        let client = register_client(&f).await;
+        let grant = grant(&f, &client).await;
+        let access = grant["access_token"].as_str().unwrap();
+        let refresh = grant["refresh_token"].as_str().unwrap();
+        // Simulate a conflicting writer to the transactional snapshot.
+        let competing = ControlStore::open(directory.join("control.sqlite")).unwrap();
+        let (generation, payload) = competing.oauth_grants_snapshot().unwrap().unwrap();
+        competing
+            .replace_oauth_grants_snapshot(Some(generation), &payload)
+            .unwrap();
+        let response = refresh_request(&f, &client, refresh).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "temporarily_unavailable");
+        assert!(body.get("access_token").is_none());
+        assert_eq!(access_status(&f, access).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            f.client
+                .post(format!("{}/revoke", f.base))
+                .form(&[("token", refresh)])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(competing);
+        drop(f);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_grants_and_changed_binding_do_not_resurrect() {
+        let directory = test_directory();
+        let mut f = persistent_fixture(&directory).await;
+        let client = register_client(&f).await;
+        let first = grant(&f, &client).await;
+        let access = first["access_token"].as_str().unwrap();
+        let refresh = first["refresh_token"].as_str().unwrap();
+        {
+            let mut store = f.oauth.store.lock().unwrap();
+            let family = store.refresh_tokens[&hash(refresh)];
+            store.families.get_mut(&family).unwrap().expires =
+                Instant::now() - Duration::from_secs(1);
+            store.tokens.get_mut(&hash(access)).unwrap().expires =
+                Instant::now() - Duration::from_secs(1);
+            f.oauth.persist_grants(&mut store).unwrap();
+        }
+        f = restarted_fixture(f, &directory).await;
+        assert_eq!(access_status(&f, access).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            refresh_request(&f, &client, refresh).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let fresh = grant(&f, &client).await;
+        let fresh_access = fresh["access_token"].as_str().unwrap();
+        let base = f.base.clone();
+        drop(f);
+        let config = OAuthConfig {
+            issuer_url: base,
+            access_token_ttl_seconds: 3600,
+            refresh_token_ttl_seconds: 3600,
+        };
+        let clients = directory.join("oauth-clients.json");
+        let control = ControlStore::open(directory.join("control.sqlite")).unwrap();
+        let changed = OAuthState::new(&config, "/mcp", Some(clients.clone()))
+            .unwrap()
+            .with_control(control.clone(), "new-owner-bearer")
+            .unwrap();
+        assert!(!changed.accepts(fresh_access));
+        drop(changed);
+        let reverted = OAuthState::new(&config, "/mcp", Some(clients))
+            .unwrap()
+            .with_control(control, SECRET)
+            .unwrap();
+        assert!(!reverted.accepts(fresh_access));
+        drop(reverted);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
-    fn registered_clients_survive_restart_but_tokens_do_not() {
+    fn registered_clients_survive_restart_without_a_control_store() {
         let directory =
             std::env::temp_dir().join(format!("deep-obsidian-oauth-{}", generate_token()));
         let path = directory.join("oauth-clients.json");
@@ -1913,7 +2528,9 @@ mod tests {
                 hash("temporary-access"),
                 AccessToken {
                     identity: TokenIdentity::Classic { revision: None },
+                    client_id: "test-client".into(),
                     expires: Instant::now() + CODE_TTL,
+                    wall_expires: SystemTime::now() + CODE_TTL,
                     family: None,
                 },
             );

@@ -30,7 +30,7 @@ impl Drop for ControlGuard {
     }
 }
 
-fn lock(config: &ResolvedServiceConfig) -> Result<File> {
+pub(crate) fn lock(config: &ResolvedServiceConfig) -> Result<File> {
     let dir = multiuser::state_dir(config);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("control.lock");
@@ -47,8 +47,14 @@ fn lock(config: &ResolvedServiceConfig) -> Result<File> {
 }
 
 pub fn start(state: &AppState) -> Result<ControlGuard> {
-    state.control.as_ref().context("control store missing")?;
     let file = lock(&state.config)?;
+    start_locked(state, file)
+}
+
+/// Start the operator channel while retaining the already acquired state lock.
+/// HTTP startup must own the lock before it restores or changes OAuth grants.
+pub(crate) fn start_locked(state: &AppState, file: File) -> Result<ControlGuard> {
+    state.control.as_ref().context("control store missing")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
