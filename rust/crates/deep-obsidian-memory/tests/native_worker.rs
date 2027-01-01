@@ -523,3 +523,128 @@ async fn comparison_revisions_are_durable_bitemporal_and_project_scoped() {
         assert_eq!(n, 1, "only the studio comparison survives");
     }
 }
+
+#[tokio::test]
+async fn citation_requires_an_indexed_same_project_receipt_and_two_valid_intervals() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = VaultId("common".into());
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let mut lookup = query(10);
+    lookup.query = "rain".into();
+    let project = lookup.project_id.as_deref();
+    let observation =
+        json!({"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]});
+    let model = Model::spawn(vec![
+        json!({"claims":[observation],"links":[]}).to_string(),
+        json!({"claims":[observation],"links":[{"kind":"after","fact":1,"proof":2}]}).to_string(),
+    ]);
+    let extractor = OpenAiExtractor::new(&model.url, "local")
+        .unwrap()
+        .with_cited_relations();
+    let mut first = segment(&vault, 1);
+    let rain = "The rain stopped.";
+    first.excerpt = Approved::select(rain, 0..rain.len(), &[]).unwrap();
+    let anchor = store
+        .retain_dated(
+            "a",
+            first,
+            project,
+            Validity {
+                from: Some(10),
+                until: Some(30),
+            },
+            permit,
+        )
+        .unwrap();
+    let second = || {
+        let text = "The bell rang. This happened after [ref].";
+        let mut item = segment(&vault, 2);
+        item.excerpt = Approved::select(text, 0..text.len(), &[]).unwrap();
+        item
+    };
+    let cite = |project| {
+        store.retain_citing(
+            "b",
+            second(),
+            project,
+            Validity {
+                from: Some(15),
+                until: Some(40),
+            },
+            Some(&anchor),
+            permit,
+        )
+    };
+    assert_eq!(cite(project), Err(Error::Unavailable));
+    assert_eq!(
+        store
+            .work_one(&vault, "a", &extractor, permit)
+            .await
+            .unwrap(),
+        Outcome::Indexed(1)
+    );
+    model.assert_delta("user", rain);
+    assert_eq!(cite(Some("other")), Err(Error::Unavailable));
+    assert_eq!(cite(project).unwrap(), cite(project).unwrap());
+    assert_eq!(
+        store.retain_dated(
+            "b",
+            second(),
+            project,
+            Validity {
+                from: Some(15),
+                until: Some(40)
+            },
+            permit
+        ),
+        Err(Error::Conflict)
+    );
+    drop(store);
+    let store = NativeMemory::open(dir.path()).unwrap();
+    assert_eq!(
+        store
+            .work_one(&vault, "b", &extractor, permit)
+            .await
+            .unwrap(),
+        Outcome::Indexed(1)
+    );
+    model.assert_delta("user", "The bell rang.\n2. This happened after [ref].");
+    for time in [14, 15, 29, 30] {
+        let mut q = lookup.clone();
+        q.valid_at = time;
+        q.query = "bell".into();
+        let hits = store.recall(&vault, &q, 12).await.unwrap().facts;
+        assert_eq!(hits.len(), usize::from(time >= 15));
+        assert_eq!(
+            hits.iter().any(|f| f.citation.is_some()),
+            (15..30).contains(&time)
+        );
+    }
+    let db = rusqlite::Connection::open(dir.path().join("memory.sqlite")).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM cited_relations", [], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    store.forget(&vault, "a", &anchor, permit).unwrap();
+    assert_eq!(count(), 0);
+    model.close();
+}
+
+#[test]
+fn old_profile_without_the_extension_stays_readable_without_auto_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = NativeMemory::open(dir.path()).unwrap();
+    assert!(engine.supports_citations().unwrap());
+    drop(engine);
+    let db = rusqlite::Connection::open(dir.path().join("memory.sqlite")).unwrap();
+    db.execute_batch("DROP TABLE cited_relations").unwrap();
+    drop(db);
+    let engine = NativeMemory::open(dir.path()).unwrap();
+    assert!(!engine.supports_citations().unwrap());
+    engine
+        .retain("a", segment(&VaultId("common".into()), 1), None, permit)
+        .unwrap();
+}

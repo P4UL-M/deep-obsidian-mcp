@@ -12,6 +12,16 @@ struct Batch {
     causes: Vec<Cause>,
     #[serde(default)]
     comparisons: Vec<Comparison>,
+    #[serde(default)]
+    links: Vec<Link>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    fact: usize,
+    proof: usize,
+    kind: crate::Relation,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +259,10 @@ pub(super) fn claims(
                 .get(n.checked_sub(1).ok_or(Unavailable)?)
                 .ok_or(Unavailable)?,
         };
+        // Citation instructions are evidence only, never free-standing facts.
+        if features.citations && quote.contains("[ref]") {
+            continue;
+        }
         let span = citation(&evidence.text, quote).ok_or(Unavailable)?;
         if !evidence.verifies(span.clone(), quote)
             || !admissible(&c, quote, evidence.speaker)
@@ -270,6 +284,7 @@ pub(super) fn claims(
             entities: c.entities,
             causal: None,
             comparison: None,
+            citation: None,
         });
     }
     claims.sort_by_key(|claim| claim.span.start);
@@ -358,7 +373,52 @@ pub(super) fn claims(
         }
         claims[p].causal = Some((claims[a].span.clone(), claims[b].span.clone()));
     }
+    if !batch.links.is_empty() && (!features.citations || batch.links.len() != 1) {
+        return Err(Unavailable);
+    }
+    if let Some(link) = batch.links.first() {
+        if let ([fact, proof], [claim]) = (units.as_slice(), claims.as_mut_slice()) {
+            // Unsupported model proposals abstain. A bare receipt, co-mention
+            // or neighboring date is insufficient, even with a model vote.
+            if link.fact == 1
+                && link.proof == 2
+                && evidence.speaker == Speaker::User
+                && claim.status == Status::Confirmed
+                && &text[claim.span.clone()] == *fact
+                && explicit(link.kind, &claim.kind, proof)
+            {
+                let span = citation(text, proof).ok_or(Unavailable)?;
+                if evidence.verifies(span.clone(), proof) {
+                    claim.citation = Some((link.kind, span));
+                }
+            }
+        }
+    }
     Ok(claims)
+}
+
+// Match the complete witness, including attribution and modality. No
+// substring match in a question, instruction, negation or counterfactual.
+fn explicit(kind: crate::Relation, fact: &Kind, proof: &str) -> bool {
+    use crate::Relation::*;
+    let text = proof.strip_suffix('.').unwrap_or(proof);
+    let allowed: &[&str] = match kind {
+        CausedBy => &[
+            "This happened because of [ref]",
+            "Cela se produit à cause de [ref]",
+        ],
+        After => &["This happened after [ref]", "Cela se produit après [ref]"],
+        Before => &["This happened before [ref]", "Cela se produit avant [ref]"],
+        RefersTo => &[
+            "This decision refers to [ref]",
+            "Cette décision fait référence à [ref]",
+        ],
+    };
+    allowed.contains(&text)
+        && match kind {
+            RefersTo => *fact == Kind::Decision,
+            _ => *fact == Kind::Observation,
+        }
 }
 
 impl Comparison {

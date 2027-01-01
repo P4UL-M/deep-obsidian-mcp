@@ -1,4 +1,4 @@
-use super::{comparisons, entities, NativeMemory};
+use super::{citations, comparisons, entities, NativeMemory};
 use crate::{
     fusion::{rank_window, Candidate},
     ledger::{evidence, Error, Result},
@@ -84,6 +84,20 @@ fn search(
         .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ");
+    let mut edges = if crate::ledger::has_citations(db)?
+        && db
+            .prepare_cached("SELECT 1 FROM cited_relations WHERE vault=? AND subject IS NOT NULL")?
+            .exists([&vault.0])?
+    {
+        Some(db.prepare(
+            "SELECT target,kind,proof_start,proof_end FROM cited_relations
+         WHERE subject=?1 AND vault=?2 AND source=?3 AND revision=?4",
+        )?)
+    } else {
+        None
+    };
+    let mut indices = BTreeMap::new();
+    let mut pending = Vec::new();
     let mut statement=db.prepare(
         "SELECT a.id,a.source,a.revision,a.start_byte,a.end_byte,a.kind,a.status,a.conflict_group,
                 m.project_id,child.recorded_at,CASE WHEN a.encoder=?1 THEN a.vector END,
@@ -161,6 +175,28 @@ fn search(
             (None, None) => None,
             _ => return Err(Error::Storage),
         };
+        indices.insert(id, candidates.len());
+        if let Some(q) = edges.as_mut() {
+            let mut rows = q.query(params![id, vault.0, source.source_id, source.revision])?;
+            if let Some(edge) = rows.next()? {
+                let proof_start: usize = edge.get(2)?;
+                let proof_end: usize = edge.get(3)?;
+                let witness = proof
+                    .text
+                    .get(proof_start..proof_end)
+                    .ok_or(Error::Storage)?;
+                if !proof.verifies(proof_start..proof_end, witness) {
+                    return Err(Error::Storage);
+                }
+                pending.push(citations::Edge {
+                    subject: id,
+                    target: edge.get(0)?,
+                    kind: serde_json::from_value(serde_json::Value::String(edge.get(1)?))
+                        .map_err(|_| Error::Storage)?,
+                    proof: witness.to_owned(),
+                });
+            }
+        }
         let fact = Fact {
             causal_link,
             id: fact_id(start, end),
@@ -171,6 +207,7 @@ fn search(
             by: proof.speaker.label().to_string(),
             sources: vec![source],
             alias_evidence: None,
+            citation: None,
             contributor_ref: Some(row.get(21)?),
             preference: None,
             project_id: row.get(8)?,
@@ -237,6 +274,9 @@ fn search(
     }
     if !partial && single_name {
         entities::resolve(&query.query, &subjects, &authors, &mut candidates);
+    }
+    if !partial && matcher.allows_expansion() {
+        citations::attach(&mut candidates, &indices, pending, &matcher);
     }
     let facts = rank_window(&query.query, vector, candidates, !partial);
     // Consolidate identical, independently evidenced preferences within the

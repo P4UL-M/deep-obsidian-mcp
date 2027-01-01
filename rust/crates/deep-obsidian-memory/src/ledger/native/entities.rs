@@ -150,6 +150,7 @@ mod tests {
             span: 0..quote.len(),
             causal: None,
             comparison: None,
+            citation: None,
             kind: Kind::Observation,
             status: Status::Confirmed,
             group: None,

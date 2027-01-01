@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+mod citations;
 mod comparisons;
 mod entities;
 mod search;
@@ -77,6 +78,11 @@ impl NativeMemory {
         Ok(engine)
     }
 
+    /// Legacy sandboxes remain readable without mutating their schema.
+    pub fn supports_citations(&self) -> Result<bool> {
+        super::has_citations(&self.store()?.0)
+    }
+
     pub fn with_encoder(mut self, encoder: Encoder) -> Self {
         self.encoder = Some(encoder);
         self
@@ -115,9 +121,23 @@ impl NativeMemory {
         valid: Validity,
         permit: impl Fn(&VaultId, &str) -> bool,
     ) -> Result<Source> {
+        self.retain_citing(actor, segment, project, valid, None, permit)
+    }
+
+    /// The caller must fence read and write authority on this same vault.
+    /// Reference is independent from the correction parent, never a grant.
+    pub fn retain_citing(
+        &self,
+        actor: &str,
+        segment: Segment<'_>,
+        project: Option<&str>,
+        valid: Validity,
+        reference: Option<&Source>,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<Source> {
         let receipt = self
             .store()?
-            .accept_dated(actor, segment, project, valid, permit)?;
+            .accept_dated(actor, segment, project, valid, reference, permit)?;
         self.wake.notify_one();
         Ok(receipt)
     }
@@ -298,6 +318,33 @@ fn project(
         }
         if let Some(pair) = &claim.comparison {
             comparisons::index(db, id, pair)?;
+        }
+        if let Some((kind, span)) = &claim.citation {
+            if !super::has_citations(db)? {
+                return Err(Error::Unavailable);
+            }
+            let proof = row.text.get(span.clone()).ok_or(Error::Invalid)?;
+            if !row.verifies(span.clone(), proof) {
+                return Err(Error::Invalid);
+            }
+            // Erasure may remove the anchor while extraction runs. Never
+            // recreate it or substitute a new head based on matching text.
+            db.execute(
+                "UPDATE cited_relations SET subject=?,kind=?,proof_start=?,proof_end=?
+                WHERE vault=? AND source=? AND revision=? AND subject IS NULL",
+                params![
+                    id,
+                    serde_json::to_value(kind)
+                        .map_err(|_| Error::Invalid)?
+                        .as_str()
+                        .ok_or(Error::Invalid)?,
+                    span.start,
+                    span.end,
+                    row.vault.0,
+                    source.source_id,
+                    source.revision
+                ],
+            )?;
         }
         ids.push(id);
         entities::index(db, id, claim, quote)?;

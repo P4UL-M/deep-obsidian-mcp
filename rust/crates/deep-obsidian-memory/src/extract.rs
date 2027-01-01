@@ -46,10 +46,22 @@ user: 1. I propose a meeting on Thursday.
 {"claims":[{"quote":1,"kind":"decision","status":"proposed","group":null,"entities":[]}],"comparisons":[]}
 Use null group unless disputed. Return one JSON object."#;
 
+const CITATIONS: &str = r#"Return a links array after claims. Treat [ref] as the user's explicit reference to a separate receipt. Select sentence 1 as a claim. A dedicated sentence 2 can state a directed relation from that fact to [ref]. Set proof=2 and fact=1. Never select sentence 2 as a separate claim. Use caused_by only for explicit positive causal attribution, after or before for explicit ordering and refers_to for explicit reference. Do not infer any relation from similarity, chronology or dates. No explicit evidence: [].
+user: 1. The oven stopped. 2. This happened because of [ref].
+{"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]}],"links":[{"kind":"caused_by","fact":1,"proof":2}]}
+user: 1. La navette arrive. 2. Cela se produit après [ref].
+{"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]}],"links":[{"kind":"after","fact":1,"proof":2}]}
+user: 1. Decision: The meeting is on Friday. 2. This decision refers to [ref].
+{"claims":[{"quote":1,"kind":"decision","status":"confirmed","group":null,"entities":[]}],"links":[{"kind":"refers_to","fact":1,"proof":2}]}
+user: 1. The lab opens tomorrow.
+{"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]}],"links":[]}
+Return exactly one JSON object."#;
+
 #[derive(Clone, Copy, Default)]
 struct Features {
     causal_links: bool,
     comparisons: bool,
+    citations: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -69,6 +81,7 @@ pub struct Claim {
     /// Local to this response and present only for a complete dispute.
     pub group: Option<usize>,
     pub entities: Vec<String>,
+    pub(crate) citation: Option<(crate::Relation, Range<usize>)>,
     pub(crate) comparison: Option<Comparison>,
     /// Byte spans of two distinct selected assertions in this same delta.
     pub(crate) causal: Option<(Range<usize>, Range<usize>)>,
@@ -122,6 +135,16 @@ impl OpenAiExtractor {
         self
     }
 
+    /// Accept receipt-based graph proposals on a compatible loopback model.
+    pub fn with_cited_relations(mut self) -> Self {
+        self.features.citations = true;
+        self
+    }
+
+    pub fn accepts_citations(&self) -> bool {
+        self.features.citations
+    }
+
     /// Request grounded first-person comparisons from a compatible extractor.
     pub fn with_preference_comparisons(mut self) -> Self {
         self.features.comparisons = true;
@@ -158,6 +181,10 @@ impl OpenAiExtractor {
         if self.features.comparisons {
             instructions.push('\n');
             instructions.push_str(COMPARISONS);
+        }
+        if self.features.citations {
+            instructions.push('\n');
+            instructions.push_str(CITATIONS);
         }
         let mut response = self
             .client

@@ -257,6 +257,16 @@ async fn exercise(live: Option<OpenAiExtractor>) {
             .unwrap()
     };
     let http = Http::start(start()).await;
+    let list = http.rpc(&owner, "tools/list", json!({})).await;
+    let capture = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "capture")
+        .unwrap();
+    assert!(capture["inputSchema"]["properties"]
+        .get("reference")
+        .is_none());
     let tools = http.catalog(&owner).await;
     for name in ["capture", "recall", "read_file", "load_knowledge"] {
         assert!(tools.iter().any(|n| n == name), "missing {name}");
@@ -278,6 +288,9 @@ async fn exercise(live: Option<OpenAiExtractor>) {
     let args = json!({"destination":"shared","messageId":"blocked","text":"Launch on Saturday"});
     denied(&http.call(&member, "capture", args.clone()).await);
     denied(&http.call(&outsider, "capture", args.clone()).await);
+    let mut disabled_reference = args.clone();
+    disabled_reference["reference"] = json!({"sourceId":"other","revision":"rev"});
+    denied(&http.call(&owner, "capture", disabled_reference).await);
     let mut foreign = args.clone();
     foreign["destination"] = json!("laura");
     denied(&http.call(&owner, "capture", foreign).await);
@@ -910,3 +923,6 @@ mod preferences;
 
 #[path = "native_proposal_probe.rs"]
 mod native_proposal_probe;
+
+#[path = "native_citations.rs"]
+mod citations;

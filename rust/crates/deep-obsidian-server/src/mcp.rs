@@ -302,8 +302,8 @@ pub async fn handle_request(
                             }
                         } }
                         if state.access.is_some() { definitions.push(crate::multiuser::membership_definition()); }
-                        if state.native_memory.is_some() && state.access.is_some() {
-                            definitions.extend(crate::native_memory::definitions());
+                        if let (Some(memory), Some(_)) = (&state.native_memory, &state.access) {
+                            definitions.extend(memory.definitions());
                         }
                         definitions
                     },

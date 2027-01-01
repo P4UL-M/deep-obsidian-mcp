@@ -60,6 +60,7 @@ impl FactProvider for Frozen {
                 by: "lead".into(),
                 causal_link: None,
                 alias_evidence: None,
+                citation: None,
                 contributor_ref: None,
                 preference: None,
                 sources: vec![Source {
