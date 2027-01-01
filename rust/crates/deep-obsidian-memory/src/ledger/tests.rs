@@ -319,7 +319,7 @@ fn unrelated_or_newer_databases_and_corrupted_evidence_are_rejected() {
         db.claim(&vault, "alice", allow),
         Err(Error::Storage)
     ));
-    db.0.execute_batch("PRAGMA user_version=5").unwrap();
+    db.0.execute_batch("PRAGMA user_version=6").unwrap();
     drop(db);
     assert!(matches!(Ledger::open(dir.path()), Err(Error::Storage)));
     let other = tempdir().unwrap();
@@ -344,7 +344,13 @@ fn legacy_journal_gets_an_empty_subject_index_without_guessing_from_mentions() {
         )
         .unwrap();
     db.0.execute_batch(
-        "DROP TABLE causal_edges; DROP TABLE entity_subjects; PRAGMA user_version=2",
+        "DROP TABLE preference_episodes;
+         DROP TABLE preference_observations;
+         DROP TRIGGER bind_contributor;
+         DROP TABLE contributor_handles;
+         DROP TABLE causal_edges;
+         DROP TABLE entity_subjects;
+         PRAGMA user_version=2",
     )
     .unwrap();
     drop(db);

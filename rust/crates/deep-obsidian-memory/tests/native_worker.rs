@@ -366,7 +366,7 @@ async fn causal_edge_and_both_endpoints_share_validity_and_erasure() {
     let facts = store.recall(&vault, &lookup(40), 12).await.unwrap().facts;
     assert_eq!(facts.len(), 3);
     let proof = facts.iter().find(|f| f.causal_link.is_some()).unwrap();
-    assert_eq!(proof.sources, [ticket.clone()]);
+    assert_eq!(proof.sources.as_slice(), std::slice::from_ref(&ticket));
     let mut earlier = lookup(40);
     earlier.known_at = proof.time.recorded_at - 1;
     assert!(store
@@ -391,4 +391,135 @@ async fn causal_edge_and_both_endpoints_share_validity_and_erasure() {
         .unwrap()
         .facts
         .is_empty());
+}
+
+#[tokio::test]
+async fn comparison_revisions_are_durable_bitemporal_and_project_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = VaultId("common".into());
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let plus = "For Forum, I prefer tea over juice.";
+    let minus = "Pour Forum, je préfère juice à tea.";
+    let selection = |active: &str, other: &str| {
+        json!({
+        "claims":[{"quote":1,"kind":"preference","status":"confirmed","group":null,"entities":[]}],
+        "comparisons":[{"quote":1,"context":"Forum","preferred":active,"alternative":other}]
+    }).to_string()
+    };
+    let model = Model::spawn(vec![
+        selection("tea", "juice"),
+        selection("juice", "tea"),
+        selection("juice", "tea"),
+        selection("tea", "juice"),
+    ]);
+    let extractor = OpenAiExtractor::new(&model.url, "synthetic")
+        .unwrap()
+        .with_preference_comparisons();
+    let mut sources = vec![];
+    for (i, (phrase, project)) in [
+        (plus, "kiosk"),
+        (minus, "studio"),
+        (minus, "kiosk"),
+        (plus, "kiosk"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut item = segment(&vault, if i == 3 { 3 } else { i as u8 + 1 });
+        if i == 3 {
+            item.parent = Some(&sources[2]);
+            item.revision_key = [7; 16];
+            // Distinct ledger instants without changing the machine clock.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        item.excerpt = Approved::select(phrase, 0..phrase.len(), &[]).unwrap();
+        let receipt = store
+            .retain_dated(
+                "a",
+                item,
+                Some(project),
+                Validity {
+                    from: Some(10),
+                    until: Some(20),
+                },
+                permit,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .work_one(&vault, "a", &extractor, permit)
+                .await
+                .unwrap(),
+            Outcome::Indexed(1)
+        );
+        model.assert_delta("user", phrase);
+        sources.push(receipt);
+    }
+    model.close();
+    drop(store);
+    let store = NativeMemory::open(dir.path()).unwrap();
+    let mut lookup = query(12);
+    lookup.project_id = None;
+    let hits = store.recall(&vault, &lookup, 10).await.unwrap().facts;
+    assert_eq!(hits.len(), 2);
+    let kiosk = hits
+        .iter()
+        .find(|f| f.project_id.as_deref() == Some("kiosk"))
+        .unwrap();
+    let profile = kiosk.preference.as_ref().unwrap();
+    assert_eq!(
+        profile.state,
+        deep_obsidian_memory::PreferenceState::Repeated
+    );
+    assert_eq!(profile.evidence.len(), 2);
+    assert_eq!(
+        hits.iter()
+            .find(|f| f.project_id.as_deref() == Some("studio"))
+            .unwrap()
+            .preference
+            .as_ref()
+            .unwrap()
+            .evidence
+            .len(),
+        1
+    );
+    let correction = profile
+        .evidence
+        .iter()
+        .find(|r| r.source == sources[3])
+        .unwrap();
+    lookup.known_at = correction.time.recorded_at - 1;
+    lookup.project_id = Some("kiosk".into());
+    let past = store.recall(&vault, &lookup, 10).await.unwrap().facts;
+    let previous = past[0].preference.as_ref().unwrap();
+    assert_eq!(previous.id, profile.id);
+    assert_eq!(
+        previous.state,
+        deep_obsidian_memory::PreferenceState::Conflicting
+    );
+    assert!(previous
+        .evidence
+        .iter()
+        .any(|e| e.source == sources[2]
+            && e.time.recorded_until == Some(correction.time.recorded_at)));
+    assert!(store.forget_own(&vault, "b", &sources[3], permit).is_err());
+    assert!(store.forget_own(&vault, "a", &sources[2], permit).is_err());
+    for i in [3, 0] {
+        store.forget_own(&vault, "a", &sources[i], permit).unwrap();
+    }
+    assert!(store
+        .recall(&vault, &lookup, 10)
+        .await
+        .unwrap()
+        .facts
+        .is_empty());
+    let db = rusqlite::Connection::open(dir.path().join("memory.sqlite")).unwrap();
+    for table in ["preference_episodes", "preference_observations"] {
+        let n: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1, "only the studio comparison survives");
+    }
 }

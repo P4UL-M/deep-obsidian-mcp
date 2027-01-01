@@ -1,4 +1,4 @@
-use super::{entities, NativeMemory};
+use super::{comparisons, entities, NativeMemory};
 use crate::{
     fusion::{rank_window, Candidate},
     ledger::{evidence, Error, Result},
@@ -88,10 +88,16 @@ fn search(
         "SELECT a.id,a.source,a.revision,a.start_byte,a.end_byte,a.kind,a.status,a.conflict_group,
                 m.project_id,child.recorded_at,CASE WHEN a.encoder=?1 THEN a.vector END,
                 r.valid_from,r.valid_until,profile.signature,e.kind,e.name,e.alias,
-                cause.start_byte,cause.end_byte,effect.start_byte,effect.end_byte
+                cause.start_byte,cause.end_byte,effect.start_byte,effect.end_byte,
+                contributor.handle,obs.id,obs.context,
+                CASE WHEN episode.picks_first THEN obs.first_choice ELSE obs.second_choice END,
+                CASE WHEN episode.picks_first THEN obs.second_choice ELSE obs.first_choice END
          FROM assertions a
          JOIN revisions r USING(vault,source,revision)
          JOIN messages m USING(vault,source)
+         JOIN contributor_handles contributor USING(vault,actor)
+         LEFT JOIN preference_episodes episode ON episode.assertion=a.id
+         LEFT JOIN preference_observations obs ON obs.id=episode.observation
          LEFT JOIN revisions child ON child.vault=r.vault AND child.source=r.source AND child.parent=r.revision
          LEFT JOIN preferences profile ON profile.assertion=a.id
          LEFT JOIN entity_subjects e ON e.assertion=a.id
@@ -121,6 +127,7 @@ fn search(
     let mut authors = Vec::new();
     let mut subjects = Vec::new();
     let mut supports = BTreeMap::new();
+    let mut observations = comparisons::Snapshot::default();
     let mut seeds = BTreeMap::<String, BTreeSet<usize>>::new();
     let mut partial = terms.len() > 48;
     while let Some(row) = rows.next()? {
@@ -164,6 +171,8 @@ fn search(
             by: proof.speaker.label().to_string(),
             sources: vec![source],
             alias_evidence: None,
+            contributor_ref: Some(row.get(21)?),
+            preference: None,
             project_id: row.get(8)?,
             conflict_group: row.get(7)?,
             time: Timeline {
@@ -182,7 +191,9 @@ fn search(
             }),
             None => None,
         });
-        if let Some(signature) = row.get::<_, Option<Vec<u8>>>(13)? {
+        if let Some(slot) = row.get::<_, Option<String>>(22)? {
+            observations.include(&fact, slot, row.get(23)?, row.get(24)?, row.get(25)?);
+        } else if let Some(signature) = row.get::<_, Option<Vec<u8>>>(13)? {
             supports.insert(fact.id.clone(), (proof.contributor.clone(), signature));
         }
         authors.push(proof.contributor);
@@ -233,7 +244,10 @@ fn search(
     // automatically because contributors are selected from this snapshot.
     let mut profile = BTreeMap::new();
     let mut consolidated: Vec<Fact> = Vec::new();
-    for fact in facts {
+    for mut fact in facts {
+        if !partial && !observations.attach(&mut fact) {
+            continue;
+        }
         if let Some((actor, signature)) = supports.remove(&fact.id) {
             let key = (
                 fact.project_id.clone(),

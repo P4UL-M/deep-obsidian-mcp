@@ -165,3 +165,91 @@ reject. It receives no labels for the trial inputs.
 cargo test --locked -p deep-obsidian-server --test multiuser \
   native_http::live_causal_receipts_through_authenticated_mcp -- --ignored --nocapture
 ```
+
+## Explicit first-person comparisons
+
+Enable `OpenAiExtractor::with_preference_comparisons()` on the existing sandbox
+extractor. The model selects a numbered confirmed preference and proposes
+`comparisons` with that sentence number in `quote` and literal `context`,
+`preferred` and `alternative` fields. An empty array abstains. The projection
+requires a single approved user statement, two distinct options and a complete
+literal match of one of these forms.
+
+- `For CONTEXT, I prefer A over B.`
+- `Pour CONTEXT, je préfère A à B.`
+
+Each slot is a single alphanumeric token, 2–64 UTF-8 bytes. Matching preserves
+spelling and case. The extractor must supply the slots, including the direction.
+The guard vetoes an ungrounded comparison. An independently valid ordinary
+claim can still be retrieved. No assistant turn, proposal or third-person
+report qualifies as personal preference evidence.
+
+The durable worker creates a stable observation for each contributor,
+vault, project, context and unordered pair. Every accepted assertion attaches
+its own choice and receipt in the same commit. The profile belongs to the
+vault. `contributorRef` is an opaque, vault-local author handle. Readers of
+shared facts can correlate contributions inside that vault. The role and
+vault on a fact apply to every supporting receipt in its observation.
+
+The optional `preference` object includes an ID, context, state and evidence.
+Each item in `evidence` carries the exact selected sentence, both alternatives,
+its own source revision and its own timeline. The outer fact keeps the quote
+and status of the matching contribution. Inspect the state before interpreting
+an individual choice.
+
+- `reported` has support from a single contribution.
+- `repeated` needs at least two distinct message sources in agreement.
+- `conflicting` exposes simultaneous opposing selections without choosing a winner.
+
+The worker groups evidence durably. Recall uses visible receipts in the same
+snapshot before ranking, with no background model call for consolidation.
+A truncated candidate scan withholds the observation. The byte budget applies
+to the whole observation. Oversized evidence can therefore yield an
+`insufficientBudget` response. Existing facts require a fresh authorized
+projection to participate in v5 comparisons. No implicit reprojection occurs.
+
+In the authenticated sandbox, capture accepts explicit `validFrom` and
+`validUntil` bounds in UTC Unix seconds. Recall accepts `validAt` and
+`knownAt`. Intervals include their start and exclude their end. With no
+cutoffs the server uses now. Server acquisition timestamps stay separate.
+Use a new message for a new declaration. Reuse its original message ID with
+the current receipt as `parent` to correct a revision. The current author
+can use `forget_contribution` with `destination` and the current `source`
+to remove the contribution and all its revisions. This also removes it from
+historical queries. A replay fence survives. Backups and physical journal
+reclamation have their own lifecycle.
+
+### Targeted trials
+
+Use the chat settings above and an isolated local endpoint supporting both
+`claims` and `comparisons`. For constrained decoders the
+[trial regex](comparisons.regex) supplies the JSON shape, including
+the empty-array option. The model selects every comparison and
+all of its values. Compare returned claims with structured evidence, since
+a valid object can still contain an ungrounded selection.
+
+The held-out probe prints the two exact-query ranks and the French question
+ranks. Missing verified matches print as
+`None`. Record them even when the test process exits successfully. The tests
+use the authenticated HTTP sandbox with the encoder disabled.
+
+```sh
+cargo test --locked -p deep-obsidian-server --test multiuser \
+  native_http::preferences::live_consolidation_on_two_contributors -- --ignored --nocapture
+cargo test --locked -p deep-obsidian-server --test multiuser \
+  native_http::native_proposal_probe::held_out_proposal_before_another_contributors_confirmation -- --ignored --nocapture
+```
+
+In a synthetic local run, Qwen2.5 1.5B Instruct 4-bit (MLX, greedy constrained
+decoding) processed six fresh delta projections across the two accounts and
+two vaults. The authenticated scenario took 14.06 seconds including retries
+of the capture receipts, polling, ACL changes, server restart and erasure.
+The six chat calls took 1.98–2.05 seconds each. No embedding service was used.
+This is a contract example with exact supported phrasing.
+
+In the separate proposal probe the direct weekday queries each verified the
+matching contribution at rank 1. The French question about the original
+proposal returned the later confirmed date first and the proposal second.
+Speaker handles, roles, status and source receipts were distinct and correct.
+Treat this as a ranking miss at top 1 with evidence present at rank 2. This
+one lexical trial is independent of the earlier six-question run.

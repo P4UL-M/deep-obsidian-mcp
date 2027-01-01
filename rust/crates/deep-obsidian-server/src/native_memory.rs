@@ -6,7 +6,7 @@ use crate::{mcp::AppState, protocol::ToolDefinition};
 use access::Profiles;
 use anyhow::{ensure, Context};
 use deep_obsidian_memory::{
-    ledger::{Approved, Segment, Speaker},
+    ledger::{Approved, Segment, Speaker, Validity},
     recall, Access, Encoder, NativeMemory, OpenAiExtractor, Query, Source, Worker,
 };
 use serde::Deserialize;
@@ -21,6 +21,7 @@ use std::{
 const REFUSED: &str = "memory request unavailable";
 const CAPTURE: &str = "capture";
 const RECALL: &str = "recall";
+const FORGET: &str = "forget_contribution";
 const PROGRESS: &str = "memory_status";
 
 pub(crate) struct Sandbox {
@@ -80,31 +81,37 @@ impl AppState {
 }
 
 pub(crate) fn handles(name: &str) -> bool {
-    matches!(name, CAPTURE | RECALL | PROGRESS)
+    matches!(name, CAPTURE | RECALL | PROGRESS | FORGET)
 }
 
-pub(crate) fn definitions() -> [ToolDefinition; 3] {
+pub(crate) fn definitions() -> [ToolDefinition; 4] {
     let string = json!({"type":"string","minLength":1,"maxLength":256});
     let destination =
         json!({"type":"string","minLength":1,"description":"One explicit writable mount ID."});
+    let seconds = json!({"type":"integer","description":"Explicit UTC Unix seconds."});
+    let receipt = json!({"type":"object","additionalProperties":false,"required":["sourceId","revision"],"properties":{"sourceId":string,"revision":string}});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         ToolDefinition {
             name: name.into(),
             description: description.into(),
-            annotations: Some(json!({"readOnlyHint":name != CAPTURE})),
+            annotations: Some(
+                json!({"readOnlyHint":matches!(name, RECALL|PROGRESS),"destructiveHint":name == FORGET}),
+            ),
             execution: None,
             input_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
         }
     };
     [
-        tool(CAPTURE,"Queue one explicitly approved first-person contribution for background indexing. Only send the approved user delta. Reuse messageId for retries. Supply the previous receipt as parent for a correction.",
+        tool(CAPTURE,"Queue one explicitly approved first-person contribution for background indexing. Only send the approved user delta. Reuse messageId for retries. Supply the previous receipt as parent for a correction. Only supply explicitly stated validity bounds, inclusive start and exclusive end.",
             json!({"destination":destination,"messageId":string,"text":{"type":"string","minLength":1,"maxLength":8192},
-            "parent":{"type":"object","additionalProperties":false,"required":["sourceId","revision"],"properties":{"sourceId":string,"revision":string}}}),
+            "parent":receipt,"validFrom":seconds,"validUntil":seconds}),
             &["destination","messageId","text"]),
-        tool(RECALL,"Search indexed facts with provenance across currently readable vaults. To read notes use load_knowledge explicitly.",
-            json!({"query":{"type":"string","minLength":1,"maxLength":1024}}),&["query"]),
+        tool(RECALL,"Search indexed facts with provenance across currently readable vaults. validAt selects the effective time and knownAt the retrieval history cutoff. Both default to now. To read notes use load_knowledge explicitly.",
+            json!({"query":{"type":"string","minLength":1,"maxLength":1024},"validAt":seconds,"knownAt":seconds}),&["query"]),
         tool(PROGRESS,"Inspect your own pending and completed work on one writable mount.",
-            json!({"destination":destination}),&["destination"])
+            json!({"destination":destination}),&["destination"]),
+        tool(FORGET,"Erase your own entire contribution history from one writable vault using its current receipt.",
+            json!({"destination":destination,"source":receipt}),&["destination","source"])
     ]
 }
 
@@ -115,12 +122,22 @@ struct Capture {
     message_id: String,
     text: String,
     parent: Option<Source>,
+    valid_from: Option<i64>,
+    valid_until: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Forget {
+    destination: String,
+    source: Source,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Search {
     query: String,
+    known_at: Option<i64>,
+    valid_at: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,8 +201,21 @@ impl Sandbox {
                     observed_at: 0,
                     excerpt: Approved::select(text, 0..text.len(), &[])?,
                 };
-                let source = self.engine.retain(actor, segment, None, permit)?;
+                let valid = Validity {
+                    from: capture.valid_from,
+                    until: capture.valid_until,
+                };
+                let source = self
+                    .engine
+                    .retain_dated(actor, segment, None, valid, permit)?;
                 json!({"source":source})
+            }
+            FORGET => {
+                let input: Forget = serde_json::from_value(args.clone())?;
+                let vault = profiles.destination(state, &input.destination)?;
+                self.engine
+                    .forget_own(&vault, actor, &input.source, permit)?;
+                json!({"forgotten":true})
             }
             PROGRESS => {
                 let input: Progress = serde_json::from_value(args.clone())?;
@@ -200,8 +230,8 @@ impl Sandbox {
                 let query = Query {
                     query: input.query,
                     project_id: None,
-                    known_at: now,
-                    valid_at: now,
+                    known_at: input.known_at.unwrap_or(now).min(now),
+                    valid_at: input.valid_at.unwrap_or(now),
                 };
                 let response = recall(&self.engine, &audience, None, &query, None, 2048).await?;
                 serde_json::to_value(response)?

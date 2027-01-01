@@ -88,6 +88,8 @@ fn extract(row: &Evidence) -> Result<Fact, Error> {
         by,
         causal_link: None,
         alias_evidence: None,
+        contributor_ref: None,
+        preference: None,
         sources: vec![row.source.clone()],
         project_id: None,
         conflict_group: None,

@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+mod comparisons;
 mod entities;
 mod search;
 mod worker;
@@ -129,6 +130,18 @@ impl NativeMemory {
         permit: impl Fn(&VaultId, &str) -> bool,
     ) -> Result<()> {
         self.store()?.forget(vault, actor, source, permit)
+    }
+
+    /// Authenticated self-service erasure. Ownership and the current revision
+    /// are checked inside the same transaction that removes all projections.
+    pub fn forget_own(
+        &self,
+        vault: &VaultId,
+        actor: &str,
+        source: &Source,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<()> {
+        self.store()?.remove(vault, actor, source, true, permit)
     }
 
     pub fn progress(
@@ -282,6 +295,9 @@ fn project(
                 "INSERT INTO preferences(assertion,signature) VALUES(?,?)",
                 params![id, super::digest(&normalized)],
             )?;
+        }
+        if let Some(pair) = &claim.comparison {
+            comparisons::index(db, id, pair)?;
         }
         ids.push(id);
         entities::index(db, id, claim, quote)?;
