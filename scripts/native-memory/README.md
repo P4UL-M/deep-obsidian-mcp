@@ -253,3 +253,43 @@ proposal returned the later confirmed date first and the proposal second.
 Speaker handles, roles, status and source receipts were distinct and correct.
 Treat this as a ranking miss at top 1 with evidence present at rank 2. This
 one lexical trial is independent of the earlier six-question run.
+
+## Explicit cross-contribution citations
+
+Use a fresh disposable sandbox with `OpenAiExtractor::with_cited_relations()`.
+The authenticated `capture` schema then accepts an optional `reference` equal to
+the earlier capture's `source` (sourceId and revision). Wait for indexing first.
+The target must be a current, single-assertion user receipt in the same project
+and vault. `parent` corrects the writer's own earlier contribution. `reference`
+cites another contribution and can cross authors. Approve both the reference
+and the exact text. Never append an invented witness to an ordinary user turn.
+
+For example, after indexing “The turbine stalled.”, a second contributor
+can cite its receipt with “Le voyant clignote. Cela se produit après [ref].”
+Only that new delta reaches extraction. Alongside `claims`, the extended model
+returns `"links":[{"kind":"after","fact":1,"proof":2}]` or an empty array.
+The worker checks the full second sentence against the selected direction.
+Observation pairs accept explicit `before`, `after` or `caused_by`. A confirmed
+decision can explicitly cite a proposed or confirmed one via `refers_to`.
+The bilingual sentence forms are listed in
+[the validator](../../rust/crates/deep-obsidian-memory/src/extract/validate.rs).
+A user's causal assertion records attribution, not an independent experiment.
+
+Search by the cited fact's terms to find its dependents. Inspect `citation.kind`,
+`proof` and `target` in the matching fact. The two authors, statuses, timelines
+and receipts remain separate. Only a single hop within the complete authorized
+candidate window is supported. A correction never retargets a citation.
+Erasure removes the edge even from historical recall. Older sandbox databases
+remain readable with the feature disabled. There is no backfill.
+
+With the loopback variables above and a model that supports the links schema:
+
+```sh
+cargo test --locked -p deep-obsidian-server --test multiuser \
+  native_http::citations::live_receipts_with_a_configurable_local_model -- --ignored --nocapture
+```
+
+The separate historical probes accept the comparison schema. Run each ignored
+case in `native_http::native_proposal_probe::` individually. Record rejected
+extractions separately from the reported ranks. A successful process can still
+show a top-1 ranking miss.

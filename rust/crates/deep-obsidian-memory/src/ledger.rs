@@ -142,6 +142,15 @@ pub struct Validity {
 
 pub struct Ledger(Connection);
 
+// A v5 sandbox opened before the opt-in extension has no edge table.
+fn has_citations(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cited_relations'",
+        )?
+        .exists([])?)
+}
+
 fn check(permit: &impl Fn(&VaultId, &str) -> bool, vault: &VaultId, actor: &str) -> Result<()> {
     if vault.0.trim().is_empty() || actor.trim().is_empty() || !permit(vault, actor) {
         return Err(Error::Unavailable);
@@ -210,6 +219,11 @@ impl Ledger {
         if identity.1 < 5 {
             tx.execute_batch(include_str!("ledger/comparisons.sql"))?;
         }
+        // A fresh sandbox can opt into citations. Do not silently migrate
+        // existing journals or synthesize anchors from old messages.
+        if identity.1 == 0 {
+            tx.execute_batch(include_str!("ledger/citations.sql"))?;
+        }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if mode != "wal" {
@@ -237,7 +251,14 @@ impl Ledger {
         project_id: Option<&str>,
         permit: impl Fn(&VaultId, &str) -> bool,
     ) -> Result<Source> {
-        self.accept_dated(actor, segment, project_id, Validity::default(), permit)
+        self.accept_dated(
+            actor,
+            segment,
+            project_id,
+            Validity::default(),
+            None,
+            permit,
+        )
     }
 
     fn accept_dated(
@@ -246,6 +267,7 @@ impl Ledger {
         segment: Segment<'_>,
         project_id: Option<&str>,
         valid: Validity,
+        reference: Option<&Source>,
         permit: impl Fn(&VaultId, &str) -> bool,
     ) -> Result<Source> {
         if valid.from.zip(valid.until).is_some_and(|(lo, hi)| lo >= hi) {
@@ -266,6 +288,24 @@ impl Ledger {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        let mut segment = segment;
+        if let Some(target) = reference {
+            if segment.speaker != Speaker::User || !has_citations(&tx)? {
+                return Err(Error::Unavailable);
+            }
+            // Bind retries to the exact approved receipt without persisting
+            // an extra copy after erasure, even if the body is unchanged.
+            let mut key = Sha256::new();
+            key.update(segment.revision_key);
+            for item in [&target.source_id, &target.revision] {
+                if item.is_empty() || item.len() > 256 {
+                    return Err(Error::Invalid);
+                }
+                key.update((item.len() as u64).to_le_bytes());
+                key.update(item.as_bytes());
+            }
+            segment.revision_key.copy_from_slice(&key.finalize()[..16]);
+        }
         let hash = digest(segment.excerpt.0);
         let source_id = match message {
             Some((_, None, _)) => return Err(Error::Unavailable),
@@ -353,6 +393,29 @@ impl Ledger {
             ],
             |r| r.get(0),
         )?;
+        if let Some(target) = reference {
+            // Require one unambiguous user assertion in an earlier, committed
+            // head. The receipt is resolved only in the authorized destination.
+            let n = tx.execute(
+                "INSERT INTO cited_relations(vault,source,revision,target)
+                 SELECT a.vault,?1,?2,min(a.id) FROM assertions a
+                 JOIN messages m USING(vault,source)
+                 WHERE a.vault=?3 AND a.source=?4 AND a.revision=?5 AND a.source<>?1
+                   AND m.head=a.revision AND m.project_id IS ?6 AND m.speaker='user'
+                 GROUP BY a.vault HAVING count(*)=1",
+                params![
+                    source_id,
+                    revision,
+                    vault.0,
+                    target.source_id,
+                    target.revision,
+                    project_id
+                ],
+            )?;
+            if n != 1 {
+                return Err(Error::Unavailable);
+            }
+        }
         tx.execute(
             "UPDATE messages SET head=? WHERE vault=? AND source=?",
             params![revision, vault.0, source_id],

@@ -27,6 +27,7 @@ const PROGRESS: &str = "memory_status";
 pub(crate) struct Sandbox {
     engine: NativeMemory,
     profiles: Arc<Profiles>,
+    citations: bool,
     _worker: Worker,
 }
 
@@ -66,6 +67,11 @@ impl AppState {
         }
         let live = profiles.clone();
         let generation = profiles.clone();
+        let citations = extractor.accepts_citations();
+        ensure!(
+            !citations || engine.supports_citations()?,
+            "citations require a fresh sandbox"
+        );
         let worker = engine.start_fenced_worker(
             extractor,
             move |vault, actor| live.write(vault, actor),
@@ -74,6 +80,7 @@ impl AppState {
         self.native_memory = Some(Arc::new(Sandbox {
             engine,
             profiles,
+            citations,
             _worker: worker,
         }));
         Ok(self)
@@ -84,27 +91,33 @@ pub(crate) fn handles(name: &str) -> bool {
     matches!(name, CAPTURE | RECALL | PROGRESS | FORGET)
 }
 
-pub(crate) fn definitions() -> [ToolDefinition; 4] {
-    let string = json!({"type":"string","minLength":1,"maxLength":256});
-    let destination =
-        json!({"type":"string","minLength":1,"description":"One explicit writable mount ID."});
-    let seconds = json!({"type":"integer","description":"Explicit UTC Unix seconds."});
-    let receipt = json!({"type":"object","additionalProperties":false,"required":["sourceId","revision"],"properties":{"sourceId":string,"revision":string}});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        ToolDefinition {
-            name: name.into(),
-            description: description.into(),
-            annotations: Some(
-                json!({"readOnlyHint":matches!(name, RECALL|PROGRESS),"destructiveHint":name == FORGET}),
-            ),
-            execution: None,
-            input_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
+impl Sandbox {
+    pub(crate) fn definitions(&self) -> [ToolDefinition; 4] {
+        let string = json!({"type":"string","minLength":1,"maxLength":256});
+        let destination =
+            json!({"type":"string","minLength":1,"description":"One explicit writable mount ID."});
+        let seconds = json!({"type":"integer","description":"Explicit UTC Unix seconds."});
+        let receipt = json!({"type":"object","additionalProperties":false,"required":["sourceId","revision"],"properties":{"sourceId":string,"revision":string}});
+        let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+            ToolDefinition {
+                name: name.into(),
+                description: description.into(),
+                annotations: Some(
+                    json!({"readOnlyHint":matches!(name, RECALL|PROGRESS),"destructiveHint":name == FORGET}),
+                ),
+                execution: None,
+                input_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
+            }
+        };
+        let mut capture = json!({"destination":destination,"messageId":string,"text":{"type":"string","minLength":1,"maxLength":8192},
+        "parent":receipt,"validFrom":seconds,"validUntil":seconds});
+        let mut description = String::from("Queue one explicitly approved first-person contribution for background indexing. Only send the approved user delta. Reuse messageId for retries. Supply the previous receipt as parent for a correction. Only supply explicitly stated validity bounds, inclusive start and exclusive end.");
+        if self.citations {
+            capture["reference"] = receipt.clone();
+            description.push_str(" For an explicit citation supply reference with the current indexed one-fact receipt from this mount. Send one assertion and its approved witness sentence, e.g. This happened after [ref]. Reference is independent of parent.");
         }
-    };
-    [
-        tool(CAPTURE,"Queue one explicitly approved first-person contribution for background indexing. Only send the approved user delta. Reuse messageId for retries. Supply the previous receipt as parent for a correction. Only supply explicitly stated validity bounds, inclusive start and exclusive end.",
-            json!({"destination":destination,"messageId":string,"text":{"type":"string","minLength":1,"maxLength":8192},
-            "parent":receipt,"validFrom":seconds,"validUntil":seconds}),
+        [
+        tool(CAPTURE,&description,capture,
             &["destination","messageId","text"]),
         tool(RECALL,"Search indexed facts with provenance across currently readable vaults. validAt selects the effective time and knownAt the retrieval history cutoff. Both default to now. To read notes use load_knowledge explicitly.",
             json!({"query":{"type":"string","minLength":1,"maxLength":1024},"validAt":seconds,"knownAt":seconds}),&["query"]),
@@ -113,6 +126,7 @@ pub(crate) fn definitions() -> [ToolDefinition; 4] {
         tool(FORGET,"Erase your own entire contribution history from one writable vault using its current receipt.",
             json!({"destination":destination,"source":receipt}),&["destination","source"])
     ]
+    }
 }
 
 #[derive(Deserialize)]
@@ -122,6 +136,7 @@ struct Capture {
     message_id: String,
     text: String,
     parent: Option<Source>,
+    reference: Option<Source>,
     valid_from: Option<i64>,
     valid_until: Option<i64>,
 }
@@ -205,9 +220,15 @@ impl Sandbox {
                     from: capture.valid_from,
                     until: capture.valid_until,
                 };
-                let source = self
-                    .engine
-                    .retain_dated(actor, segment, None, valid, permit)?;
+                ensure!(capture.reference.is_none() || self.citations, REFUSED);
+                let source = self.engine.retain_citing(
+                    actor,
+                    segment,
+                    None,
+                    valid,
+                    capture.reference.as_ref(),
+                    permit,
+                )?;
                 json!({"source":source})
             }
             FORGET => {

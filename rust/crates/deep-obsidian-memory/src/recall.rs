@@ -111,7 +111,25 @@ impl Fact {
                         && !e.value.trim().is_empty()
                 })
         });
+        let citation = self.citation.as_ref().is_none_or(|link| {
+            let other = &link.target;
+            self.vault_id == other.vault_id
+                && self.project_id == other.project_id
+                && other.citation.is_none()
+                && other.matches_query(query)
+                && self.by == "user"
+                && other.by == "user"
+                && !link.proof.trim().is_empty()
+                && self.sources.len() == 1
+                && other.sources.len() == 1
+                && self.sources[0].source_id != other.sources[0].source_id
+                && !other.sources[0].source_id.is_empty()
+                && !other.sources[0].revision.is_empty()
+                && !other.value.trim().is_empty()
+                && !other.id.trim().is_empty()
+        });
         comparison
+            && citation
             && visible(&self.time)
             && self
                 .alias_evidence

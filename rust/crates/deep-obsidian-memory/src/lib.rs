@@ -104,6 +104,26 @@ pub struct PreferenceObservation {
     pub evidence: Vec<PreferenceReceipt>,
 }
 
+/// A user explicitly cited one other approved turn. The witness comes
+/// from the reporting fact's own revision. The cited fact keeps its own
+/// attribution, status, interval and receipt. No recursive traversal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Citation {
+    pub kind: Relation,
+    pub proof: String,
+    pub target: Box<Fact>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    CausedBy,
+    After,
+    Before,
+    RefersTo,
+}
+
 /// A validated assertion. Providers cannot attach note data.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -123,6 +143,8 @@ pub struct Fact {
     pub alias_evidence: Option<AliasEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causal_link: Option<CausalLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<Citation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

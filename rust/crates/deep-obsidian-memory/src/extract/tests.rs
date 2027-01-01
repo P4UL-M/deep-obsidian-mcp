@@ -434,3 +434,78 @@ fn preference_selection_needs_a_grounded_approved_self_report() {
     )
     .is_err());
 }
+
+#[test]
+fn a_link_needs_both_model_selection_and_an_exact_positive_witness() {
+    let claim =
+        json!({"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]});
+    let edge = json!({"kind":"caused_by","fact":1,"proof":2});
+    let check = |witness: &str, links: Value| {
+        let text = format!("The mill shut down. {witness}");
+        let bytes = completion(&json!({"claims":[claim],"links":links}).to_string());
+        parse(
+            &bytes,
+            &evidence(&text, Speaker::User),
+            Features {
+                citations: true,
+                ..Default::default()
+            },
+        )
+    };
+    let confirmed = "This happened because of [ref].";
+    assert!(check(confirmed, json!([])).unwrap()[0].citation.is_none());
+    let link = check(confirmed, json!([edge])).unwrap();
+    assert_eq!(
+        link[0].citation.as_ref().unwrap().0,
+        crate::Relation::CausedBy
+    );
+    for proof in [
+        "This happened after [ref].",
+        "This happened at the same time as [ref].",
+        "This happened because of [ref]?",
+        "This never happened because of [ref].",
+        "This might have happened because of [ref].",
+        "This happened because of [ref]. The witness objected.",
+        "Cette décision fait référence à [ref].",
+        "This happened before [ref].",
+        "The technician came later.",
+        "This happened because of [ref] according to a rumour.",
+    ] {
+        let selected = check(proof, json!([edge])).unwrap();
+        assert!(selected[0].citation.is_none(), "{proof}");
+    }
+    for bad in [
+        json!({"kind":"caused_by","fact":2,"proof":1}),
+        json!({"kind":"caused_by","fact":1,"proof":8}),
+    ] {
+        assert!(check(confirmed, json!([bad])).unwrap()[0]
+            .citation
+            .is_none());
+    }
+    let body = "The mill shut down. This happened before [ref].";
+    let response = json!({"claims":[claim],"links":[{"kind":"before","fact":1,"proof":2}]});
+    let batch = completion(&response.to_string());
+    let row = evidence(body, Speaker::User);
+    assert!(parse(&batch, &row, Features::default()).is_err());
+    let c = parse(
+        &batch,
+        &row,
+        Features {
+            citations: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(c[0].citation.as_ref().unwrap().0, crate::Relation::Before);
+    let mut invented = response.clone();
+    invented["links"][0]["sourceId"] = json!("fabricated");
+    assert!(parse(
+        &completion(&invented.to_string()),
+        &row,
+        Features {
+            citations: true,
+            ..Default::default()
+        }
+    )
+    .is_err());
+}
