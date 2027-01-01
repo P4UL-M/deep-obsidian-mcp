@@ -2,6 +2,16 @@
 
 All notable changes to deep-obsidian-mcp are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Unexpired OAuth access and refresh grants now survive service restarts using
+  the private control database. Refresh rotation, spent-token replay revocation,
+  client/credential binding and absolute expiry are retained. In-flight consent
+  and authorization codes remain ephemeral; clients authorized before this update
+  must reconnect once. No bearer values are persisted.
+
 ## v0.2.0-alpha.16 — 2026-12-26
 
 ### Added

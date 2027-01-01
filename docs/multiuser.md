@@ -77,7 +77,7 @@ Use `--dry-run` to inspect the request without creating accounts. Do not put gen
 
 ## Server state and backups
 
-Mount definitions in `config.json` remain authoritative for storage connections. Users, Argon2 password verifiers, grants, credential generations, hashed local sessions and audit metadata live in `control.sqlite`. Back up this database as authoritative state, using a SQLite-consistent backup or stopping the service before copying it. Indexes remain derived data shared by authorized users of each mount.
+Mount definitions in `config.json` remain authoritative for storage connections. Users, Argon2 password verifiers, grants, credential generations, hashed local sessions, hashed OAuth grant metadata and audit metadata live in `control.sqlite`. Back up this database as authoritative state, using a SQLite-consistent backup or stopping the service before copying it. Indexes remain derived data shared by authorized users of each mount.
 
 The state directory is `DEEP_OBSIDIAN_STATE_DIR`, then `DO_STATE_DIR`, then the configuration file's directory (or the index directory when no config file is used). Docker defaults to the persistent `/var/lib/deep-obsidian-mcp` volume. Keep config, control state and indexes outside filesystem vaults. Multiuser rejects overlapping physical filesystem roots; private vaults need separate storage roots or databases.
 

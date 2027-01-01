@@ -199,8 +199,9 @@ the container's home directory — *not* into the volume. The entrypoint deletes
 store and re-injects every secret on every boot. Three consequences worth stating:
 
 - The state volume holds configuration, derived indexes and application control
-  state. With multiuser, `control.sqlite` contains password verifiers, users and
-  grants, and `multiuser-mode.json` records the selected mode. Back up both with
+  state. `control.sqlite` contains persisted OAuth grant metadata and, with
+  multiuser, password verifiers, users and grants. `multiuser-mode.json` records
+  the selected mode. Back up both with
   the configuration; losing them requires restoring or recreating application
   accounts and permissions. See [control-state backups](multiuser.md#server-state-and-backups).
   Backend secret values are not copied into this volume.
@@ -435,5 +436,8 @@ it is also the password entered by the owner on `/authorize`. Never place it in
 a plugin, client metadata or client-side configuration. OAuth requires HTTPS
 externally and a single server instance; publish `/authorize`, `/token`, `/register`
 and `/.well-known/*` through the same proxy. Persist the index directory to retain
-registered clients. Codes, access tokens and refresh tokens are invalidated on restart. See
+registered clients, and preserve the private state volume containing
+`control.sqlite` for unexpired grants and refresh replay history. In-flight codes
+and consent requests do not survive restart; grants issued prior to this change
+need one new authorization. See
 [OAuth setup](oauth.md) for the full configuration and limitations.

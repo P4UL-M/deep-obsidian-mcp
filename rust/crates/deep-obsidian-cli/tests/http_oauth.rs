@@ -41,16 +41,7 @@ impl Server {
         let config = json!({"vaultPath": vault, "indexDir": directory.join("index"), "transport":"http", "http":{"host":"127.0.0.1", "port":port}, "autoReindex":{"enabled":false}, "auth":auth});
         let path = directory.join("config.json");
         std::fs::write(&path, config.to_string()).unwrap();
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_deep-obsidian-mcp"))
-            .args(["--config", path.to_str().unwrap(), "serve"])
-            .env("DEEP_OBSIDIAN_AUTH_TOKEN", SECRET)
-            .env("XDG_CONFIG_HOME", directory.join("config"))
-            .env_remove("DEEP_OBSIDIAN_ALLOW_INSECURE")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let child = Self::spawn(&directory);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
@@ -62,15 +53,36 @@ impl Server {
             base,
             client,
         };
+        server.wait_ready().await;
+        server
+    }
+
+    fn spawn(directory: &std::path::Path) -> tokio::process::Child {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_deep-obsidian-mcp"))
+            .arg("--config")
+            .arg(directory.join("config.json"))
+            .arg("serve")
+            .env("DEEP_OBSIDIAN_AUTH_TOKEN", SECRET)
+            .env("DEEP_OBSIDIAN_STATE_DIR", directory)
+            .env("XDG_CONFIG_HOME", directory.join("config"))
+            .env_remove("DEEP_OBSIDIAN_ALLOW_INSECURE")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    async fn wait_ready(&mut self) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 assert!(
-                    server.child.try_wait().unwrap().is_none(),
+                    self.child.try_wait().unwrap().is_none(),
                     "HTTP server exited before readiness"
                 );
-                if server
+                if self
                     .client
-                    .get(format!("{}/healthz", server.base))
+                    .get(format!("{}/healthz", self.base))
                     .send()
                     .await
                     .is_ok_and(|response| response.status() == StatusCode::OK)
@@ -82,7 +94,19 @@ impl Server {
         })
         .await
         .expect("server starts within 10s");
-        server
+    }
+
+    async fn restart(&mut self) {
+        // A killed process cannot flush memory during shutdown; only a grant
+        // committed before its response can be recovered by the next process.
+        self.child.kill().await.unwrap();
+        self.child = Self::spawn(&self.directory);
+        self.client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        self.wait_ready().await;
     }
 
     async fn mcp(&self, bearer: Option<&str>, method: &str, params: Value) -> reqwest::Response {
@@ -164,7 +188,7 @@ async fn real_http_legacy_bearer_and_mcp_api_remain_unchanged() {
 
 #[tokio::test]
 async fn real_http_oauth_discovery_consent_mcp_and_binary_upload() {
-    let server = Server::start(true).await;
+    let mut server = Server::start(true).await;
     let response = server.mcp(None, "initialize", json!({})).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(response.headers()[header::WWW_AUTHENTICATE]
@@ -263,6 +287,7 @@ async fn real_http_oauth_discovery_consent_mcp_and_binary_upload() {
     assert_eq!(response.status(), StatusCode::OK);
     let token: Value = response.json().await.unwrap();
     let access = token["access_token"].as_str().unwrap();
+    server.restart().await;
     let response = server.mcp(Some(access), "initialize", json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.json::<Value>().await.unwrap()["result"]["serverInfo"]["name"].is_string());
@@ -330,6 +355,11 @@ async fn real_http_oauth_discovery_consent_mcp_and_binary_upload() {
     assert_eq!(response.status(), StatusCode::OK);
     let renewed: Value = response.json().await.unwrap();
     assert_ne!(renewed["refresh_token"], token["refresh_token"]);
+    assert!(
+        renewed["refresh_token_expires_in"].as_u64().unwrap()
+            <= token["refresh_token_expires_in"].as_u64().unwrap()
+    );
+    server.restart().await;
     assert_eq!(
         server
             .mcp(
@@ -353,6 +383,7 @@ async fn real_http_oauth_discovery_consent_mcp_and_binary_upload() {
         .await
         .unwrap();
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    server.restart().await;
     assert_eq!(
         server
             .mcp(Some(access), "initialize", json!({}))
