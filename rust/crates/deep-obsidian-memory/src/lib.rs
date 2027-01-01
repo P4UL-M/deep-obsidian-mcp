@@ -75,6 +75,35 @@ pub struct CausalLink {
     pub effect_id: String,
 }
 
+/// Independent evidence for one explicitly expressed ranking. The scope,
+/// authenticated contributor and role are those of the containing fact.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreferenceReceipt {
+    pub source: Source,
+    pub time: Timeline,
+    pub preferred: String,
+    pub alternative: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferenceState {
+    Reported,
+    Repeated,
+    Conflicting,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreferenceObservation {
+    pub id: String,
+    pub context: String,
+    pub state: PreferenceState,
+    pub evidence: Vec<PreferenceReceipt>,
+}
+
 /// A validated assertion. Providers cannot attach note data.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -85,6 +114,10 @@ pub struct Fact {
     pub value: String,
     pub status: Status,
     pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributor_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preference: Option<PreferenceObservation>,
     pub sources: Vec<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_evidence: Option<AliasEvidence>,

@@ -37,6 +37,30 @@ user: 1. Le bus arrive. 2. Ensuite la place se vide.
 {"claims":[{"quote":1,"kind":"observation","status":"confirmed","group":null,"entities":[]},{"quote":2,"kind":"observation","status":"confirmed","group":null,"entities":[]}],"causes":[]}
 Return exactly one JSON object."#;
 
+const COMPARISONS: &str = r#"Return a comparisons array after claims. Select a confirmed preference for a user's explicit first-person comparative choice. Copy each simple context, preferred name and alternative exactly, without translation or articles. quote is the same sentence number as the claim. Use [] for every other statement, including reports about other people, decisions and proposals.
+user: 1. For Delta, I prefer bikes over cars.
+{"claims":[{"quote":1,"kind":"preference","status":"confirmed","group":null,"entities":[]}],"comparisons":[{"quote":1,"context":"Delta","preferred":"bikes","alternative":"cars"}]}
+user: 1. Pour leçon, je préfère piano à flûte.
+{"claims":[{"quote":1,"kind":"preference","status":"confirmed","group":null,"entities":[]}],"comparisons":[{"quote":1,"context":"leçon","preferred":"piano","alternative":"flûte"}]}
+user: 1. I propose a meeting on Thursday.
+{"claims":[{"quote":1,"kind":"decision","status":"proposed","group":null,"entities":[]}],"comparisons":[]}
+Use null group unless disputed. Return one JSON object."#;
+
+#[derive(Clone, Copy, Default)]
+struct Features {
+    causal_links: bool,
+    comparisons: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Comparison {
+    pub quote: usize,
+    pub context: String,
+    pub preferred: String,
+    pub alternative: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Claim {
     pub span: Range<usize>,
@@ -45,6 +69,7 @@ pub struct Claim {
     /// Local to this response and present only for a complete dispute.
     pub group: Option<usize>,
     pub entities: Vec<String>,
+    pub(crate) comparison: Option<Comparison>,
     /// Byte spans of two distinct selected assertions in this same delta.
     pub(crate) causal: Option<(Range<usize>, Range<usize>)>,
 }
@@ -54,7 +79,7 @@ pub struct OpenAiExtractor {
     client: Client,
     endpoint: Url,
     pub(crate) model: String,
-    causal_links: bool,
+    features: Features,
 }
 
 impl OpenAiExtractor {
@@ -87,13 +112,19 @@ impl OpenAiExtractor {
             client,
             endpoint,
             model: model.to_owned(),
-            causal_links: false,
+            features: Features::default(),
         })
     }
 
     /// Opt in only with a model configured for the extended extraction schema.
     pub fn with_causal_links(mut self) -> Self {
-        self.causal_links = true;
+        self.features.causal_links = true;
+        self
+    }
+
+    /// Request grounded first-person comparisons from a compatible extractor.
+    pub fn with_preference_comparisons(mut self) -> Self {
+        self.features.comparisons = true;
         self
     }
 
@@ -119,11 +150,15 @@ impl OpenAiExtractor {
             .collect::<Vec<_>>()
             .join("\n");
         let approved = format!("{speaker}: {sentences}");
-        let instructions = if self.causal_links {
-            format!("{INSTRUCTIONS}\n{RELATIONS}")
-        } else {
-            INSTRUCTIONS.to_owned()
-        };
+        let mut instructions = INSTRUCTIONS.to_owned();
+        if self.features.causal_links {
+            instructions.push('\n');
+            instructions.push_str(RELATIONS);
+        }
+        if self.features.comparisons {
+            instructions.push('\n');
+            instructions.push_str(COMPARISONS);
+        }
         let mut response = self
             .client
             .post(self.endpoint.clone())
@@ -154,7 +189,7 @@ impl OpenAiExtractor {
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse(&bytes, evidence, self.causal_links)
+        parse(&bytes, evidence, self.features)
     }
 }
 
@@ -178,7 +213,7 @@ struct Message {
     function_call: Option<serde_json::Value>,
 }
 
-fn parse(bytes: &[u8], evidence: &Evidence, causal_links: bool) -> Result<Vec<Claim>, Unavailable> {
+fn parse(bytes: &[u8], evidence: &Evidence, features: Features) -> Result<Vec<Claim>, Unavailable> {
     let Completion { choices: [choice] } =
         serde_json::from_slice(bytes).map_err(|_| Unavailable)?;
     let message = choice.message;
@@ -200,5 +235,5 @@ fn parse(bytes: &[u8], evidence: &Evidence, causal_links: bool) -> Result<Vec<Cl
     } else {
         content
     };
-    validate::claims(json, evidence, causal_links)
+    validate::claims(json, evidence, features)
 }

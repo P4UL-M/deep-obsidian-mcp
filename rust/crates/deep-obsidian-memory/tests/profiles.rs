@@ -51,6 +51,8 @@ impl FactProvider for Federation {
             by: "lead".into(),
             causal_link: None,
             alias_evidence: None,
+            contributor_ref: None,
+            preference: None,
             sources: vec![Source {
                 source_id: "e".into(),
                 revision: "1".into(),

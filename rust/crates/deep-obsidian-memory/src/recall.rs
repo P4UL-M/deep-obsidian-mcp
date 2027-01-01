@@ -88,7 +88,31 @@ impl Fact {
             within(query.known_at, Some(time.recorded_at), time.recorded_until)
                 && within(query.valid_at, time.valid_from, time.valid_until)
         };
-        visible(&self.time)
+        let comparison = self.preference.as_ref().is_none_or(|p| {
+            self.by == "user"
+                && self.kind == crate::Kind::Preference
+                && self.status == crate::Status::Confirmed
+                && self
+                    .contributor_ref
+                    .as_ref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                && !p.id.trim().is_empty()
+                && !p.context.is_empty()
+                && p.evidence.iter().any(|e| {
+                    self.sources.contains(&e.source) && e.value == self.value && e.time == self.time
+                })
+                && p.evidence.iter().all(|e| {
+                    visible(&e.time)
+                        && !e.source.source_id.is_empty()
+                        && !e.source.revision.is_empty()
+                        && !e.preferred.is_empty()
+                        && !e.alternative.is_empty()
+                        && e.preferred != e.alternative
+                        && !e.value.trim().is_empty()
+                })
+        });
+        comparison
+            && visible(&self.time)
             && self
                 .alias_evidence
                 .as_ref()

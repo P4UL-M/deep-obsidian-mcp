@@ -904,3 +904,9 @@ async fn causal_probe(extractor: OpenAiExtractor) {
     }
     http.stop().await;
 }
+
+#[path = "native_preferences.rs"]
+mod preferences;
+
+#[path = "native_proposal_probe.rs"]
+mod native_proposal_probe;

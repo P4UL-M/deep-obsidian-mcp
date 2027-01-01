@@ -195,7 +195,7 @@ impl Ledger {
             (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
                 tx.execute_batch(include_str!("ledger/schema.sql"))?;
             }
-            (1_146_047_794, 1..=4) => (),
+            (1_146_047_794, 1..=5) => (),
             _ => return Err(Error::Storage),
         }
         if identity.1 < 2 {
@@ -206,6 +206,9 @@ impl Ledger {
         }
         if identity.1 < 4 {
             tx.execute_batch(include_str!("ledger/causes.sql"))?;
+        }
+        if identity.1 < 5 {
+            tx.execute_batch(include_str!("ledger/comparisons.sql"))?;
         }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -393,19 +396,46 @@ impl Ledger {
         source: &Source,
         permit: impl Fn(&VaultId, &str) -> bool,
     ) -> Result<()> {
+        self.remove(vault, operator, source, false, permit)
+    }
+
+    fn remove(
+        &mut self,
+        vault: &VaultId,
+        operator: &str,
+        source: &Source,
+        own_head: bool,
+        permit: impl Fn(&VaultId, &str) -> bool,
+    ) -> Result<()> {
         check(&permit, vault, operator)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE messages SET head=NULL WHERE vault=? AND source=?",
-            params![vault.0, source.source_id],
+            "UPDATE messages SET head=NULL WHERE vault=? AND source=?
+             AND (?=0 OR (actor=? AND head=? AND speaker='user'))",
+            params![
+                vault.0,
+                source.source_id,
+                own_head,
+                operator,
+                source.revision
+            ],
         )?;
         if changed != 1 {
             return Err(Error::Unavailable);
         }
         tx.execute(
             "DELETE FROM revisions WHERE vault=? AND source=?",
+            params![vault.0, source.source_id],
+        )?;
+        // A replay tombstone needs no public handle. Keep the handle only
+        // while it still attributes another live message in this vault.
+        tx.execute(
+            "DELETE FROM contributor_handles WHERE vault=?1
+             AND actor=(SELECT actor FROM messages WHERE vault=?1 AND source=?2)
+             AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.vault=?1
+                 AND m.actor=contributor_handles.actor AND m.head IS NOT NULL)",
             params![vault.0, source.source_id],
         )?;
         check(&permit, vault, operator)?;

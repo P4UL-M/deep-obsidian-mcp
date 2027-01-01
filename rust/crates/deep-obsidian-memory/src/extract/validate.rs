@@ -1,6 +1,6 @@
 //! Treat the entire model reply as an untrusted batch. Guards can veto a
 //! selection, never generate a candidate or change its speaker, value or status.
-use super::{Claim, Evidence, Kind, Speaker, Status, Unavailable};
+use super::{Claim, Comparison, Evidence, Features, Kind, Speaker, Status, Unavailable};
 use serde::Deserialize;
 use std::ops::Range;
 
@@ -10,6 +10,8 @@ struct Batch {
     claims: Vec<Selection>,
     #[serde(default)]
     causes: Vec<Cause>,
+    #[serde(default)]
+    comparisons: Vec<Comparison>,
 }
 
 #[derive(Deserialize)]
@@ -222,7 +224,7 @@ fn schedule(sentence: &str) -> Option<(String, usize)> {
 pub(super) fn claims(
     json: &str,
     evidence: &Evidence,
-    causal_links: bool,
+    features: Features,
 ) -> Result<Vec<Claim>, Unavailable> {
     let batch: Batch = serde_json::from_str(json).map_err(|_| Unavailable)?;
     if batch.claims.len() > 16 {
@@ -267,6 +269,7 @@ pub(super) fn claims(
             group: c.group,
             entities: c.entities,
             causal: None,
+            comparison: None,
         });
     }
     claims.sort_by_key(|claim| claim.span.start);
@@ -297,8 +300,33 @@ pub(super) fn claims(
             }
         }
     }
+    if !batch.comparisons.is_empty() && (!features.comparisons || batch.comparisons.len() > 16) {
+        return Err(Unavailable);
+    }
+    for comparison in batch.comparisons {
+        let sentence = *units
+            .get(comparison.quote.checked_sub(1).ok_or(Unavailable)?)
+            .ok_or(Unavailable)?;
+        let claim = claims
+            .iter_mut()
+            .find(|c| &text[c.span.clone()] == sentence)
+            .ok_or(Unavailable)?;
+        if claim.comparison.is_some() {
+            return Err(Unavailable);
+        }
+        // A bad projection must never become a trait. Keep a valid ordinary
+        // claim when the selected sentence lacks literal first-person grounding.
+        if units.len() == 1
+            && evidence.speaker == Speaker::User
+            && claim.kind == Kind::Preference
+            && claim.status == Status::Confirmed
+            && comparison.grounded(sentence)
+        {
+            claim.comparison = Some(comparison);
+        }
+    }
     if !batch.causes.is_empty()
-        && (!causal_links || evidence.speaker != Speaker::User || batch.causes.len() > 16)
+        && (!features.causal_links || evidence.speaker != Speaker::User || batch.causes.len() > 16)
     {
         return Err(Unavailable);
     }
@@ -331,4 +359,28 @@ pub(super) fn claims(
         claims[p].causal = Some((claims[a].span.clone(), claims[b].span.clone()));
     }
     Ok(claims)
+}
+
+impl Comparison {
+    // The model supplies all three slots. Only complete affirmative templates
+    // are eligible, never an embedded quote, instruction or inferred subject.
+    fn grounded(&self, sentence: &str) -> bool {
+        let Self {
+            context,
+            preferred,
+            alternative,
+            ..
+        } = self;
+        let token = |s: &str| (2..=64).contains(&s.len()) && s.chars().all(char::is_alphanumeric);
+        if !token(context)
+            || !token(preferred)
+            || !token(alternative)
+            || preferred.eq_ignore_ascii_case(alternative)
+        {
+            return false;
+        }
+        let text = sentence.strip_suffix('.').unwrap_or(sentence);
+        text == format!("For {context}, I prefer {preferred} over {alternative}")
+            || text == format!("Pour {context}, je préfère {preferred} à {alternative}")
+    }
 }

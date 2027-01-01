@@ -39,7 +39,7 @@ fn validate(row: &Evidence, claims: Value) -> Result<Vec<Claim>, Unavailable> {
     parse(
         &completion(&json!({"claims":claims}).to_string()),
         row,
-        false,
+        Features::default(),
     )
 }
 
@@ -53,7 +53,7 @@ fn quote_is_a_unique_utf8_range_even_with_a_pure_json_fence() {
         json.to_string(),
         format!("\u{60}\u{60}\u{60}JSON\r\n{json}\n\u{60}\u{60}\u{60}"),
     ] {
-        let facts = parse(&completion(&block), &source, false).unwrap();
+        let facts = parse(&completion(&block), &source, Features::default()).unwrap();
         assert_eq!(facts.len(), 1);
         assert!(source.verifies(facts[0].span.clone(), APPROVED));
         assert_eq!(facts[0].entities, ["Comète"]);
@@ -197,11 +197,16 @@ fn reject_incomplete_or_decorated_completions() {
         "[]",
         "",
     ] {
-        assert!(parse(&completion(text), &row, false).is_err());
+        assert!(parse(&completion(text), &row, Features::default()).is_err());
     }
     let mut result: Value = serde_json::from_slice(&completion(r#"{"claims":[]}"#)).unwrap();
     result["choices"][0]["finish_reason"] = json!("length");
-    assert!(parse(&serde_json::to_vec(&result).unwrap(), &row, false).is_err());
+    assert!(parse(
+        &serde_json::to_vec(&result).unwrap(),
+        &row,
+        Features::default()
+    )
+    .is_err());
 }
 
 #[test]
@@ -315,7 +320,10 @@ fn explicit_causes_need_three_supported_selections_and_the_right_direction() {
         parse(
             &completion(&data.to_string()),
             &evidence(body, Speaker::User),
-            true,
+            Features {
+                causal_links: true,
+                ..Features::default()
+            },
         )
     };
     let facts = check(&batch, source).unwrap();
@@ -324,8 +332,21 @@ fn explicit_causes_need_three_supported_selections_and_the_right_direction() {
         Some((facts[0].span.clone(), facts[1].span.clone()))
     );
     let bytes = completion(&batch.to_string());
-    assert!(parse(&bytes, &evidence(source, Speaker::User), false).is_err());
-    assert!(parse(&bytes, &evidence(source, Speaker::AssistantFinal), true).is_err());
+    assert!(parse(
+        &bytes,
+        &evidence(source, Speaker::User),
+        Features::default()
+    )
+    .is_err());
+    assert!(parse(
+        &bytes,
+        &evidence(source, Speaker::AssistantFinal),
+        Features {
+            causal_links: true,
+            ..Features::default()
+        }
+    )
+    .is_err());
     for text in [
         "Le câble casse. La grue cale. La grue cale après la rupture du câble.",
         "Le câble casse. La grue cale. La grue cale parce que le vent souffle.",
@@ -356,4 +377,60 @@ fn explicit_causes_need_three_supported_selections_and_the_right_direction() {
         .unwrap()
         .iter()
         .all(|c| c.causal.is_none()));
+}
+
+#[test]
+fn preference_selection_needs_a_grounded_approved_self_report() {
+    let claim =
+        json!({"quote":1,"kind":"preference","status":"confirmed","group":null,"entities":[]});
+    let pair = json!({"quote":1,"context":"Silex","preferred":"red","alternative":"blue"});
+    let batch = json!({"claims":[claim],"comparisons":[pair]});
+    let en = "For Silex, I prefer red over blue.";
+    let fr = "Pour Silex, je préfère red à blue.";
+    let run = |text: &str, role: Speaker, input: &Value| {
+        parse(
+            &completion(&input.to_string()),
+            &evidence(text, role),
+            Features {
+                comparisons: true,
+                ..Features::default()
+            },
+        )
+    };
+    for quote in [en, fr] {
+        assert!(run(quote, Speaker::User, &batch).unwrap()[0]
+            .comparison
+            .is_some());
+        assert!(run(quote, Speaker::AssistantFinal, &batch).is_err());
+    }
+    for text in [
+        "For Silex, she prefers red over blue.",
+        "For Silex, I prefer blue over red.",
+        "For Silex, I prefer red over green.",
+        "For Nano, I prefer red over blue.",
+        "For Silex, I prefer red over blue tomorrow.",
+        "I read this: For Silex, I prefer red over blue.",
+        "For Silex, I would prefer red over blue.",
+    ] {
+        if let Ok(rows) = run(text, Speaker::User, &batch) {
+            assert!(rows.iter().all(|c| c.comparison.is_none()), "{text}");
+        }
+    }
+    let mut tentative = batch.clone();
+    tentative["claims"][0]["status"] = json!("proposed");
+    assert!(run(en, Speaker::User, &tentative).unwrap()[0]
+        .comparison
+        .is_none());
+    let mut fabricated = batch.clone();
+    fabricated["comparisons"][0]["actor"] = json!("another");
+    assert!(run(en, Speaker::User, &fabricated).is_err());
+    let mut missing = batch.clone();
+    missing["claims"] = json!([]);
+    assert!(run(en, Speaker::User, &missing).is_err());
+    assert!(parse(
+        &completion(&batch.to_string()),
+        &evidence(en, Speaker::User),
+        Features::default()
+    )
+    .is_err());
 }
